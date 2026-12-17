@@ -1,0 +1,1315 @@
+<?php
+declare(strict_types=1);
+
+defined( 'ABSPATH' ) || exit;
+
+final class SLG_Scanner {
+
+	private const MUTEX_KEY       = 'slg_scan_mutex';
+	private const STOP_FLAG_KEY   = 'slg_stop_flag';
+	private const MUTEX_TTL       = 180; // 3 minutes per chunk
+	private const TIME_BUDGET_SEC = 16;  // Safe margin under PHP max_execution_time=30s
+	private const PER_URL_CAP_SEC = 15.0; // Total per-URL budget allowing full GET + IPv4 timeout recovery
+
+	/**
+	 * Requests immediate interruption of any active full scan or pending recheck.
+	 */
+	public static function stop_scan(): array {
+		set_transient( self::STOP_FLAG_KEY, 1, 90 );
+		wp_clear_scheduled_hook( SLG_Cron::CONTINUE_HOOK );
+		delete_transient( self::MUTEX_KEY );
+
+		$state                          = slg_get_runtime_state();
+		$notice                         = SLG_I18n::t( 'Scansione o ricontrollo interrotto manualmente.', 'Scan or recheck stopped manually.' );
+		$state['scan_status']           = 'idle';
+		$state['scan_mode']             = 'idle';
+		$state['stop_requested']        = true;
+		$state['last_notice']           = $notice;
+		update_option( SLG_STATE_KEY, $state, false );
+
+		SLG_Logger::log(
+			'INFO',
+			SLG_I18n::t( 'Scansione interrotta manualmente', 'Scan stopped manually' ),
+			$notice
+		);
+
+		return array(
+			'status'  => 'stopped',
+			'stopped' => true,
+			'notice'  => $notice,
+		);
+	}
+
+	/**
+	 * Checks both transient flag and database option (bypassing per-process option cache) so concurrent stop clicks take effect immediately.
+	 */
+	public static function is_stop_requested(): bool {
+		wp_cache_delete( '_transient_' . self::STOP_FLAG_KEY, 'options' );
+		wp_cache_delete( SLG_STATE_KEY, 'options' );
+		if ( false !== get_transient( self::STOP_FLAG_KEY ) ) {
+			return true;
+		}
+		$state = slg_get_runtime_state();
+		return ! empty( $state['stop_requested'] );
+	}
+
+	private static function clear_stop_flag(): void {
+		delete_transient( self::STOP_FLAG_KEY );
+		wp_cache_delete( '_transient_' . self::STOP_FLAG_KEY, 'options' );
+	}
+
+	/**
+	 * Executes a mutex-protected, time-budgeted scan chunk.
+	 * Schedules automatic continuation via WP-Cron whenever links remain, even for manual scans.
+	 */
+	public static function run_scan( string $trigger = 'manual', bool $start_new_cycle = false ): array {
+		global $wpdb;
+
+		if ( $start_new_cycle ) {
+			self::clear_stop_flag();
+		} elseif ( self::is_stop_requested() ) {
+			$state = slg_get_runtime_state();
+			return array(
+				'status'    => 'stopped',
+				'stopped'   => true,
+				'checked'   => 0,
+				'processed' => (int) $state['scan_processed_links'],
+				'total'     => (int) $state['scan_total_links'],
+				'percent'   => 0,
+			);
+		}
+
+		$token = wp_generate_uuid4();
+		if ( false !== get_transient( self::MUTEX_KEY ) ) {
+			$state = slg_get_runtime_state();
+			$total = (int) $state['scan_total_links'];
+			$done  = (int) $state['scan_processed_links'];
+			return array(
+				'status'    => 'running' === $state['scan_status'] ? 'in_progress' : 'locked',
+				'checked'   => 0,
+				'processed' => $done,
+				'total'     => $total,
+				'percent'   => $total > 0 ? (int) min( 100, round( ( $done / $total ) * 100 ) ) : 0,
+			);
+		}
+
+		set_transient( self::MUTEX_KEY, $token, self::MUTEX_TTL );
+		$started_at = microtime( true );
+
+		try {
+			$state    = slg_get_runtime_state();
+			$settings = slg_get_settings();
+			$table    = SLG_Database::links_table();
+
+			if ( 'running' !== $state['scan_status'] || 'full' !== (string) $state['scan_mode'] || $start_new_cycle ) {
+				self::clear_stop_flag();
+				self::index_all_site_links();
+
+				$cycle_id    = (int) $state['current_cycle_id'] + 1;
+				$total_links = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} WHERE status != 'ignored'" );
+
+				$state['scan_status']           = 'running';
+				$state['scan_mode']             = 'full';
+				$state['stop_requested']        = false;
+				$state['current_cycle_id']      = $cycle_id;
+				$state['scan_started_at']       = time();
+				$state['scan_total_links']      = $total_links;
+				$state['scan_processed_links']  = 0;
+				$state['recheck_total']         = 0;
+				$state['recheck_processed']     = 0;
+				$state['recheck_healthy']       = 0;
+				$state['recheck_waf']           = 0;
+				$state['recheck_still_pending'] = 0;
+				$state['last_notice']           = '';
+				update_option( SLG_STATE_KEY, $state, false );
+
+				SLG_Logger::log(
+					'INFO',
+					sprintf(
+						'%s (%s)',
+						SLG_I18n::t( 'Scansione avviata', 'Scan started' ),
+						sanitize_key( $trigger )
+					),
+					sprintf(
+						SLG_I18n::t( 'Indicizzati %d link attivi da verificare in tutto il sito.', 'Indexed %d active links to verify across the entire site.' ),
+						$total_links
+					)
+				);
+			}
+
+			$cycle_id      = (int) $state['current_cycle_id'];
+			$batch_size    = max( 10, min( 150, (int) $settings['batch_size'] ) );
+			$links         = self::get_links_due_in_cycle( $cycle_id, $batch_size );
+			$rules         = SLG_Exceptions::get_active_rules();
+			$checked       = 0;
+			$stopped       = false;
+			$last_host_hit = array();
+
+			foreach ( $links as $row ) {
+				if ( self::is_stop_requested() ) {
+					$stopped = true;
+					break;
+				}
+				if ( get_transient( self::MUTEX_KEY ) !== $token ) {
+					break;
+				}
+				if ( $checked > 0 && ( microtime( true ) - $started_at ) >= self::TIME_BUDGET_SEC ) {
+					break;
+				}
+
+				$url  = (string) $row['url'];
+				$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+
+				if ( '' !== $host && isset( $last_host_hit[ $host ] ) ) {
+					$elapsed_ms = ( microtime( true ) - $last_host_hit[ $host ] ) * 1000;
+					$wait_ms    = (int) $settings['host_throttle_ms'] - (int) $elapsed_ms;
+					if ( $wait_ms > 0 && $wait_ms <= 1500 ) {
+						usleep( $wait_ms * 1000 );
+					}
+				}
+
+				$probe = self::probe_url_anti_false_positive( $url, $settings );
+				if ( '' !== $host ) {
+					$last_host_hit[ $host ] = microtime( true );
+				}
+
+				self::persist_probe_result( $row, $probe, $settings, $rules, $cycle_id );
+				++$checked;
+
+				// Flush real-time progress every 3 links so page reloads and polling stay live even during slow chunks.
+				if ( 0 === $checked % 3 ) {
+					$live_done                    = (int) $wpdb->get_var(
+						$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status != 'ignored' AND last_cycle_id >= %d", $cycle_id )
+					);
+					$state['scan_processed_links'] = $live_done;
+					update_option( SLG_STATE_KEY, $state, false );
+				}
+			}
+
+			$processed = (int) $wpdb->get_var(
+				$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status != 'ignored' AND last_cycle_id >= %d", $cycle_id )
+			);
+			$remaining = (int) $wpdb->get_var(
+				$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status != 'ignored' AND last_cycle_id < %d", $cycle_id )
+			);
+			$total     = max( $processed + $remaining, (int) $state['scan_total_links'] );
+			$percent   = $total > 0 ? (int) min( 100, round( ( $processed / $total ) * 100 ) ) : 100;
+
+			if ( $stopped || self::is_stop_requested() ) {
+				$stop_notice                   = sprintf(
+					SLG_I18n::t( 'Scansione interrotta manualmente a %d / %d link (%d%%).', 'Scan stopped manually at %d / %d links (%d%%).' ),
+					$processed,
+					$total,
+					$percent
+				);
+				$state['scan_status']          = 'idle';
+				$state['scan_mode']            = 'idle';
+				$state['stop_requested']       = true;
+				$state['scan_total_links']     = $total;
+				$state['scan_processed_links'] = $processed;
+				$state['last_notice']          = $stop_notice;
+				update_option( SLG_STATE_KEY, $state, false );
+				wp_clear_scheduled_hook( SLG_Cron::CONTINUE_HOOK );
+
+				return array(
+					'status'    => 'stopped',
+					'stopped'   => true,
+					'checked'   => $checked,
+					'processed' => $processed,
+					'total'     => $total,
+					'percent'   => $percent,
+					'notice'    => $stop_notice,
+				);
+			}
+
+			if ( $remaining > 0 ) {
+				$state['scan_status']          = 'running';
+				$state['scan_mode']            = 'full';
+				$state['scan_total_links']     = $total;
+				$state['scan_processed_links'] = $processed;
+				update_option( SLG_STATE_KEY, $state, false );
+
+				SLG_Logger::log(
+					'INFO',
+					SLG_I18n::t( 'Scansione in corso', 'Scan in progress' ),
+					sprintf(
+						SLG_I18n::t( 'Avanzamento: %d / %d link verificati (%d%%). Prossimo blocco pianificato.', 'Progress: %d / %d links checked (%d%%). Next chunk scheduled.' ),
+						$processed,
+						$total,
+						$percent
+					),
+					(int) round( ( microtime( true ) - $started_at ) * 1000 )
+				);
+
+				// Always schedule WP-Cron continuation so scans finish even if the browser tab is closed or refreshed.
+				SLG_Cron::schedule_continuation();
+
+				return array(
+					'status'    => 'in_progress',
+					'checked'   => $checked,
+					'processed' => $processed,
+					'total'     => $total,
+					'percent'   => $percent,
+				);
+			}
+
+			$total_duration_ms = max(
+				(int) round( ( microtime( true ) - $started_at ) * 1000 ),
+				( time() - (int) $state['scan_started_at'] ) * 1000
+			);
+			$done_notice = sprintf(
+				SLG_I18n::t( 'Scansione completata: verificati tutti i %d link del sito.', 'Scan completed: verified all %d site links.' ),
+				$total
+			);
+
+			$state['scan_status']           = 'idle';
+			$state['scan_mode']             = 'idle';
+			$state['stop_requested']        = false;
+			$state['scan_total_links']      = $total;
+			$state['scan_processed_links']  = $total;
+			$state['last_scan_at']          = time();
+			$state['last_scan_duration_ms'] = $total_duration_ms;
+			$state['last_scan_trigger']     = sanitize_key( $trigger );
+			$state['last_scan_checked']     = $total;
+			$state['last_notice']           = $done_notice;
+			update_option( SLG_STATE_KEY, $state, false );
+
+			wp_clear_scheduled_hook( SLG_Cron::CONTINUE_HOOK );
+
+			SLG_Logger::log(
+				'INFO',
+				sprintf(
+					'%s (%s)',
+					SLG_I18n::t( 'Scansione completata', 'Scan completed' ),
+					sanitize_key( $trigger )
+				),
+				$done_notice,
+				$total_duration_ms
+			);
+
+			SLG_Mailer::maybe_send_confirmed_report();
+
+			return array(
+				'status'      => 'completed',
+				'checked'     => $checked,
+				'processed'   => $total,
+				'total'       => $total,
+				'percent'     => 100,
+				'duration_ms' => $total_duration_ms,
+				'notice'      => $done_notice,
+			);
+		} finally {
+			if ( get_transient( self::MUTEX_KEY ) === $token ) {
+				delete_transient( self::MUTEX_KEY );
+			}
+		}
+	}
+
+	private static function index_all_site_links(): void {
+		global $wpdb;
+		$table      = SLG_Database::links_table();
+		$post_types = get_post_types( array( 'public' => true ), 'names' );
+		unset( $post_types['attachment'] );
+		if ( empty( $post_types ) ) {
+			$post_types = array( 'post', 'page' );
+		}
+
+		$paged = 1;
+		do {
+			$query = new WP_Query(
+				array(
+					'post_type'              => array_values( $post_types ),
+					'post_status'            => 'publish',
+					'posts_per_page'         => 100,
+					'paged'                  => $paged,
+					'no_found_rows'          => true,
+					'update_post_meta_cache' => false,
+					'update_post_term_cache' => false,
+				)
+			);
+
+			if ( empty( $query->posts ) ) {
+				break;
+			}
+
+			foreach ( $query->posts as $post ) {
+				$content = (string) $post->post_content . "\n" . (string) $post->post_excerpt;
+				self::extract_and_store_urls_from_html( $content, (int) $post->ID, $table );
+			}
+
+			$count = count( $query->posts );
+			++$paged;
+			wp_reset_postdata();
+		} while ( 100 === $count );
+
+		$menu_urls = $wpdb->get_results(
+			"SELECT p.ID, pm.meta_value, p.post_title
+			 FROM {$wpdb->posts} p
+			 INNER JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id
+			 WHERE p.post_type = 'nav_menu_item' AND p.post_status = 'publish' AND pm.meta_key = '_menu_item_url'",
+			ARRAY_A
+		);
+		if ( is_array( $menu_urls ) ) {
+			foreach ( $menu_urls as $item ) {
+				$normalized = self::normalize_extracted_url( (string) $item['meta_value'] );
+				if ( '' !== $normalized ) {
+					self::upsert_indexed_link( $table, $normalized, (int) $item['ID'], (string) $item['post_title'] );
+				}
+			}
+		}
+	}
+
+	private static function extract_and_store_urls_from_html( string $html, int $post_id, string $table ): void {
+		if ( '' === trim( $html ) ) {
+			return;
+		}
+		if ( preg_match_all( '/<a\s[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)<\/a>/is', $html, $matches, PREG_SET_ORDER ) ) {
+			foreach ( $matches as $match ) {
+				$normalized = self::normalize_extracted_url( $match[1] );
+				if ( '' === $normalized ) {
+					continue;
+				}
+				$anchor = wp_strip_all_tags( $match[2] );
+				self::upsert_indexed_link( $table, $normalized, $post_id, $anchor );
+			}
+		}
+	}
+
+	private static function normalize_extracted_url( string $raw ): string {
+		$url = trim( html_entity_decode( $raw, ENT_QUOTES, 'UTF-8' ) );
+		if ( '' === $url || str_starts_with( $url, '#' ) || str_starts_with( $url, 'mailto:' ) || str_starts_with( $url, 'tel:' ) || str_starts_with( $url, 'javascript:' ) ) {
+			return '';
+		}
+		if ( str_starts_with( $url, '//' ) ) {
+			$url = 'https:' . $url;
+		} elseif ( str_starts_with( $url, '/' ) ) {
+			$url = home_url( $url );
+		}
+		if ( ! str_starts_with( $url, 'http://' ) && ! str_starts_with( $url, 'https://' ) ) {
+			return '';
+		}
+		return $url;
+	}
+
+	private static function upsert_indexed_link( string $table, string $url, int $post_id, string $anchor ): void {
+		global $wpdb;
+		$url_hash     = hash( 'sha256', $url );
+		$clean_anchor = function_exists( 'mb_substr' ) ? mb_substr( $anchor, 0, 255, 'UTF-8' ) : substr( $anchor, 0, 255 );
+		$wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$table} (url_hash, url, post_id, anchor_text, status, last_cycle_id) VALUES (%s, %s, %d, %s, 'unverified', 0)",
+				$url_hash,
+				$url,
+				$post_id,
+				$clean_anchor
+			)
+		);
+	}
+
+	/**
+	 * Anti-false-positive HTTP/1.1 verification pipeline:
+	 * 1. Sends authentic WordPress UA first (avoids SiteGround/CDN TLS-fingerprint mismatches against spoofed Chrome+Sec-Fetch headers).
+	 * 2. On HEAD timeout, jumps immediately to GET over IPv4 with remaining budget instead of re-stalling on IPv6.
+	 * 3. Falls back cleanly to GET, HTTP/1.1 close retry, isolated OpenSSL 3.5 EOF handler, HTTPS upgrade, and Browser/Preview UA retries.
+	 */
+	public static function probe_url_anti_false_positive( string $url, array $settings ): array {
+		$safety = self::validate_external_url_ssrf( $url );
+		if ( is_wp_error( $safety ) ) {
+			return array(
+				'ok'         => false,
+				'http_code'  => null,
+				'method'     => 'BLOCKED',
+				'latency_ms' => 0,
+				'waf'        => false,
+				'error'      => $safety->get_error_message(),
+			);
+		}
+
+		$get_timeout  = max( 6, min( 12, (int) $settings['request_timeout_sec'] ) );
+		$head_timeout = min( 4, $get_timeout );
+		$accept_lang  = SLG_I18n::is_italian() ? 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7' : 'en-US,en;q=0.9';
+		$wp_version   = function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'version' ) : '7.2';
+		$headers      = array(
+			'User-Agent'      => 'WordPress/' . $wp_version . '; ' . home_url( '/' ),
+			'Accept'          => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+			'Accept-Language' => $accept_lang,
+			'Accept-Encoding' => 'gzip, deflate',
+		);
+
+		$start    = microtime( true );
+		$deadline = $start + self::PER_URL_CAP_SEC;
+		$method   = 'HEAD';
+		$probe    = self::execute_http_probe( $url, 'HEAD', $head_timeout, $headers, false );
+		$code     = $probe['code'];
+
+		$rem        = $deadline - microtime( true );
+		$err_l      = strtolower( $probe['error'] );
+		$is_timeout = $probe['is_error'] && ( str_contains( $err_l, 'timed out' ) || str_contains( $err_l, 'curl error 28' ) );
+
+		// If HEAD hits a timeout, switch straight to IPv4 GET with full remaining budget (prevents 6002ms IPv6/slow-TTFB double-timeouts).
+		if ( $rem >= 2.0 && $is_timeout ) {
+			$method = 'GET (IPv4)';
+			$probe  = self::execute_http_probe(
+				$url,
+				'GET',
+				min( 10, max( $get_timeout, (int) ceil( $rem ) ) ),
+				$headers,
+				true,
+				array( 'ipresolve_v4' => true )
+			);
+			$code   = $probe['code'];
+		} elseif ( $rem >= 2.0 && ! empty( $settings['head_to_get_fallback'] ) && ! $probe['tls_eof_ok'] && ( $probe['is_error'] || null === $code || $code >= 400 ) ) {
+			// Fall back to clean HTTP/1.1 GET (no Range header) on ANY error or non-2xx/3xx status (including 400, 403, 404, 502, 503).
+			$method = 'HEAD -> GET';
+			$probe  = self::execute_http_probe(
+				$url,
+				'GET',
+				min( 10, max( $get_timeout, 8 ), (int) ceil( $rem ) ),
+				$headers,
+				true
+			);
+			$code   = $probe['code'];
+
+			$rem2   = $deadline - microtime( true );
+			$err_l2 = strtolower( $probe['error'] );
+			if ( $rem2 >= 2.0 && $probe['is_error'] && ( str_contains( $err_l2, 'timed out' ) || str_contains( $err_l2, 'curl error 28' ) ) ) {
+				$method = 'GET (IPv4 retry)';
+				$probe  = self::execute_http_probe(
+					$url,
+					'GET',
+					min( 8, (int) ceil( $rem2 ) ),
+					$headers,
+					true,
+					array( 'ipresolve_v4' => true )
+				);
+				$code   = $probe['code'];
+			}
+		}
+
+		// Handle OpenSSL 3.5 unexpected-EOF or HTTP/2 protocol resets cleanly without response truncation.
+		$rem   = $deadline - microtime( true );
+		$err_l = strtolower( $probe['error'] );
+		if ( $rem >= 2.0 && $probe['is_error'] && ( str_contains( $err_l, 'unexpected eof' ) || str_contains( $err_l, 'curl error 92' ) || str_contains( $err_l, 'protocol_error' ) ) ) {
+			$method        = 'GET (HTTP/1.1 clean retry)';
+			$retry_headers = array_merge( $headers, array( 'Connection' => 'close' ) );
+			$probe         = self::execute_http_probe( $url, 'GET', min( 6, (int) ceil( $rem ) ), $retry_headers, false, array( 'ipresolve_v4' => true ) );
+			$code          = $probe['code'];
+			$err_l         = strtolower( $probe['error'] );
+
+			// Isolated standalone cURL fallback ONLY if OpenSSL 3.5 EOF persists after WordPress HTTP request failed.
+			$rem2 = $deadline - microtime( true );
+			if ( $rem2 >= 1.5 && $probe['is_error'] && str_contains( $err_l, 'unexpected eof' ) && function_exists( 'curl_init' ) ) {
+				$eof_probe = self::probe_tls_eof_fallback( $url, min( 5, (int) ceil( $rem2 ) ), $retry_headers );
+				if ( ! $eof_probe['is_error'] ) {
+					$probe  = $eof_probe;
+					$code   = $eof_probe['code'];
+					$method = 'GET (TLS EOF ok)';
+				}
+			}
+		}
+
+		// Plain http:// fallback to https:// if port 80 is dropped/broken by firewall or strict TLS.
+		$rem = $deadline - microtime( true );
+		if ( $rem >= 2.0 && $probe['is_error'] && str_starts_with( strtolower( $url ), 'http://' ) ) {
+			$https_url = 'https://' . substr( $url, 7 );
+			$method    = 'GET (HTTPS upgrade)';
+			$probe     = self::execute_http_probe( $https_url, 'GET', min( 6, (int) ceil( $rem ) ), $headers, false );
+			$code      = $probe['code'];
+		}
+
+		// Clean desktop Browser UA fallback (without Sec-Fetch-* mismatch headers) if origin blocks WordPress UA with 400/403/406/502.
+		$rem = $deadline - microtime( true );
+		if ( $rem >= 2.0 && ! $probe['is_error'] && in_array( $code, array( 400, 403, 406, 502 ), true ) ) {
+			$browser_headers = array(
+				'User-Agent'      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+				'Accept'          => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+				'Accept-Language' => $accept_lang,
+			);
+			$retry_browser = self::execute_http_probe( $url, 'GET', min( 5, (int) ceil( $rem ) ), $browser_headers, true );
+			if ( ! $retry_browser['is_error'] && null !== $retry_browser['code'] ) {
+				if ( $retry_browser['code'] < 400 || in_array( $retry_browser['code'], array( 404, 410 ), true ) ) {
+					$probe  = $retry_browser;
+					$code   = $retry_browser['code'];
+					$method = 'GET (Browser UA)';
+				}
+			}
+		}
+
+		// Social/link-preview User-Agent retry when edge servers still return HTTP 400/403 without JS cookies.
+		$rem = $deadline - microtime( true );
+		if ( $rem >= 2.0 && ! $probe['is_error'] && in_array( $code, array( 400, 403 ), true ) ) {
+			$preview_headers = array(
+				'User-Agent'      => 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+				'Accept'          => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+				'Accept-Language' => 'en-US,en;q=0.9',
+			);
+			$retry_preview = self::execute_http_probe( $url, 'GET', min( 5, (int) ceil( $rem ) ), $preview_headers, true );
+			if ( ! $retry_preview['is_error'] && null !== $retry_preview['code'] ) {
+				if ( $retry_preview['code'] < 400 || in_array( $retry_preview['code'], array( 404, 410 ), true ) ) {
+					$probe  = $retry_preview;
+					$code   = $retry_preview['code'];
+					$method = 'GET (Preview UA)';
+				}
+			}
+		}
+
+		$latency_ms = (int) round( ( microtime( true ) - $start ) * 1000 );
+
+		if ( ! empty( $probe['tls_eof_ok'] ) && null !== $code && $code >= 200 && $code < 400 ) {
+			return array(
+				'ok'         => true,
+				'http_code'  => $code,
+				'method'     => $method,
+				'latency_ms' => $latency_ms,
+				'waf'        => false,
+				'error'      => '',
+			);
+		}
+
+		if ( $probe['is_error'] ) {
+			return array(
+				'ok'         => false,
+				'http_code'  => null,
+				'method'     => $method,
+				'latency_ms' => $latency_ms,
+				'waf'        => false,
+				'error'      => function_exists( 'mb_substr' ) ? mb_substr( $probe['error'], 0, 200, 'UTF-8' ) : substr( $probe['error'], 0, 200 ),
+			);
+		}
+
+		$raw_headers  = is_array( $probe['headers'] ?? null ) ? $probe['headers'] : array();
+		$waf_detected = self::is_waf_or_antibot_response( $url, (int) $code, $probe['response'], $raw_headers );
+		$is_ok        = ( $code >= 200 && $code < 400 ) || 206 === $code;
+
+		return array(
+			'ok'         => $is_ok,
+			'http_code'  => $code,
+			'method'     => $method,
+			'latency_ms' => $latency_ms,
+			'waf'        => $waf_detected,
+			'error'      => $is_ok ? '' : sprintf( 'HTTP %d', (int) $code ),
+		);
+	}
+
+	/**
+	 * Executes a single SSRF-safe HTTP/1.1 request via WordPress HTTP API.
+	 * IMPORTANT: Never attaches CURLOPT_HEADERFUNCTION on WordPress's cURL handle so core header parsing always succeeds.
+	 */
+	private static function execute_http_probe(
+		string $url,
+		string $method,
+		int $timeout,
+		array $headers,
+		bool $limit_size,
+		array $curl_opts = array()
+	): array {
+		$need_hook = ! empty( $curl_opts['ipresolve_v4'] );
+		$curl_hook = static function ( mixed $handle ) use ( $curl_opts ): void {
+			if ( ! function_exists( 'curl_setopt' ) || ( ! is_resource( $handle ) && ! ( $handle instanceof CurlHandle ) ) ) {
+				return;
+			}
+			if ( ! empty( $curl_opts['ipresolve_v4'] ) && defined( 'CURL_IPRESOLVE_V4' ) ) {
+				curl_setopt( $handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4 );
+			}
+			curl_setopt( $handle, CURLOPT_FORBID_REUSE, true );
+			curl_setopt( $handle, CURLOPT_FRESH_CONNECT, true );
+		};
+
+		$args = array(
+			'method'             => $method,
+			'httpversion'        => '1.1',
+			'timeout'            => max( 2, $timeout ),
+			'redirection'        => 5,
+			'reject_unsafe_urls' => true,
+			'headers'            => $headers,
+		);
+		if ( $limit_size && 'HEAD' !== strtoupper( $method ) ) {
+			$args['limit_response_size'] = 131072;
+		}
+
+		if ( $need_hook ) {
+			add_action( 'http_api_curl', $curl_hook, 99, 1 );
+		}
+		try {
+			$response = wp_safe_remote_request( $url, $args );
+			if ( is_wp_error( $response ) ) {
+				$msg = $response->get_error_message();
+				if ( stripos( $msg, 'valid url' ) !== false || stripos( $msg, 'url valido' ) !== false ) {
+					$response = self::request_with_validated_redirects( $url, $args );
+				}
+			}
+		} finally {
+			if ( $need_hook ) {
+				remove_action( 'http_api_curl', $curl_hook, 99 );
+			}
+		}
+
+		if ( is_wp_error( $response ) ) {
+			return array(
+				'is_error'   => true,
+				'tls_eof_ok' => false,
+				'code'       => null,
+				'response'   => null,
+				'headers'    => array(),
+				'error'      => $response->get_error_message(),
+			);
+		}
+
+		return array(
+			'is_error'   => false,
+			'tls_eof_ok' => false,
+			'code'       => (int) wp_remote_retrieve_response_code( $response ),
+			'response'   => $response,
+			'headers'    => array(),
+			'error'      => '',
+		);
+	}
+
+	/**
+	 * Isolated standalone cURL helper used ONLY when OpenSSL 3.5 raises "unexpected eof while reading"
+	 * after wp_safe_remote_request() fails. Enforces SSRF DNS/IP validation on every redirect hop.
+	 */
+	private static function probe_tls_eof_fallback( string $url, int $timeout, array $headers ): array {
+		$current = str_replace( ' ', '%20', $url );
+		$hdr_list = array();
+		foreach ( $headers as $k => $v ) {
+			$hdr_list[] = $k . ': ' . $v;
+		}
+
+		for ( $hop = 0; $hop < 5; $hop++ ) {
+			$safety = self::validate_external_url_ssrf( $current );
+			if ( is_wp_error( $safety ) ) {
+				return array(
+					'is_error'   => true,
+					'tls_eof_ok' => false,
+					'code'       => null,
+					'response'   => null,
+					'headers'    => array(),
+					'error'      => $safety->get_error_message(),
+				);
+			}
+
+			$ch = curl_init( $current );
+			if ( false === $ch ) {
+				break;
+			}
+
+			curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+			curl_setopt( $ch, CURLOPT_HEADER, true );
+			curl_setopt( $ch, CURLOPT_NOBODY, true );
+			curl_setopt( $ch, CURLOPT_FOLLOWLOCATION, false );
+			curl_setopt( $ch, CURLOPT_TIMEOUT, max( 2, $timeout ) );
+			curl_setopt( $ch, CURLOPT_CONNECTTIMEOUT, max( 2, $timeout ) );
+			curl_setopt( $ch, CURLOPT_HTTPHEADER, $hdr_list );
+			curl_setopt( $ch, CURLOPT_SSL_VERIFYPEER, true );
+			curl_setopt( $ch, CURLOPT_SSL_VERIFYHOST, 2 );
+			curl_setopt( $ch, CURLOPT_FORBID_REUSE, true );
+			curl_setopt( $ch, CURLOPT_FRESH_CONNECT, true );
+			if ( defined( 'CURL_HTTP_VERSION_1_1' ) ) {
+				curl_setopt( $ch, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1 );
+			}
+			if ( defined( 'CURLPROTO_HTTP' ) && defined( 'CURLPROTO_HTTPS' ) ) {
+				curl_setopt( $ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+			}
+
+			$raw      = curl_exec( $ch );
+			$http     = (int) curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
+			$hdr_size = (int) curl_getinfo( $ch, CURLINFO_HEADER_SIZE );
+			$errmsg   = curl_error( $ch );
+			unset( $ch );
+
+			$parsed_headers = array();
+			if ( is_string( $raw ) && $hdr_size > 0 ) {
+				$raw_hdr_block = substr( $raw, 0, $hdr_size );
+				foreach ( explode( "\n", str_replace( "\r\n", "\n", $raw_hdr_block ) ) as $line ) {
+					$pos = strpos( $line, ':' );
+					if ( false !== $pos ) {
+						$hname                    = strtolower( trim( substr( $line, 0, $pos ) ) );
+						$hval                     = trim( substr( $line, $pos + 1 ) );
+						$parsed_headers[ $hname ] = $hval;
+					}
+				}
+			}
+
+			if ( in_array( $http, array( 301, 302, 303, 307, 308 ), true ) && ! empty( $parsed_headers['location'] ) ) {
+				$loc = $parsed_headers['location'];
+				if ( class_exists( 'WP_Http' ) && method_exists( 'WP_Http', 'make_absolute_url' ) ) {
+					$current = WP_Http::make_absolute_url( $loc, $current );
+				} else {
+					$current = $loc;
+				}
+				$current = str_replace( ' ', '%20', $current );
+				continue;
+			}
+
+			if ( $http >= 200 && $http < 400 ) {
+				return array(
+					'is_error'   => false,
+					'tls_eof_ok' => true,
+					'code'       => $http,
+					'response'   => null,
+					'headers'    => $parsed_headers,
+					'error'      => '',
+				);
+			}
+
+			if ( $http >= 400 ) {
+				return array(
+					'is_error'   => false,
+					'tls_eof_ok' => false,
+					'code'       => $http,
+					'response'   => null,
+					'headers'    => $parsed_headers,
+					'error'      => '',
+				);
+			}
+
+			return array(
+				'is_error'   => true,
+				'tls_eof_ok' => false,
+				'code'       => null,
+				'response'   => null,
+				'headers'    => array(),
+				'error'      => '' !== $errmsg ? $errmsg : 'Unexpected TLS EOF',
+			);
+		}
+
+		return array(
+			'is_error'   => true,
+			'tls_eof_ok' => false,
+			'code'       => null,
+			'response'   => null,
+			'headers'    => array(),
+			'error'      => 'TLS EOF fallback failed',
+		);
+	}
+
+	/**
+	 * Follows up to 5 HTTP redirects manually while enforcing SSRF private-IP/DNS validation on every hop.
+	 */
+	private static function request_with_validated_redirects( string $url, array $base_args ): mixed {
+		$current = str_replace( ' ', '%20', $url );
+		for ( $hop = 0; $hop < 5; $hop++ ) {
+			$safety = self::validate_external_url_ssrf( $current );
+			if ( is_wp_error( $safety ) ) {
+				return $safety;
+			}
+			$hop_args                       = $base_args;
+			$hop_args['redirection']        = 0;
+			$hop_args['reject_unsafe_urls'] = false;
+
+			$resp = wp_remote_request( $current, $hop_args );
+			if ( is_wp_error( $resp ) ) {
+				return $resp;
+			}
+			$code = (int) wp_remote_retrieve_response_code( $resp );
+			if ( ! in_array( $code, array( 301, 302, 303, 307, 308 ), true ) ) {
+				return $resp;
+			}
+			$location = trim( (string) wp_remote_retrieve_header( $resp, 'location' ) );
+			if ( '' === $location ) {
+				return $resp;
+			}
+			if ( class_exists( 'WP_Http' ) && method_exists( 'WP_Http', 'make_absolute_url' ) ) {
+				$current = WP_Http::make_absolute_url( $location, $current );
+			} elseif ( str_starts_with( $location, '/' ) ) {
+				$parts   = wp_parse_url( $current );
+				$current = ( $parts['scheme'] ?? 'https' ) . '://' . ( $parts['host'] ?? '' ) . $location;
+			} else {
+				$current = $location;
+			}
+			$current = str_replace( ' ', '%20', $current );
+		}
+		return new WP_Error( 'slg_too_many_redirects', SLG_I18n::t( 'Troppi reindirizzamenti HTTP.', 'Too many HTTP redirects.' ) );
+	}
+
+	/**
+	 * Detects CDN/WAF/social anti-bot gates so working URLs blocked solely at automated edges are not flagged broken.
+	 * True 404/410/5xx outages are never treated as WAF protection.
+	 */
+	private static function is_waf_or_antibot_response( string $url, int $code, mixed $response, array $raw_headers = array() ): bool {
+		if ( ! in_array( $code, array( 400, 403, 429, 503, 999 ), true ) ) {
+			return false;
+		}
+		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+		if ( ( null === $response || is_wp_error( $response ) ) && empty( $raw_headers ) ) {
+			return false;
+		}
+
+		$get_hdr = static function ( string $name ) use ( $response, $raw_headers ): string {
+			$lname = strtolower( $name );
+			if ( isset( $raw_headers[ $lname ] ) ) {
+				return (string) $raw_headers[ $lname ];
+			}
+			if ( null !== $response && ! is_wp_error( $response ) ) {
+				return (string) wp_remote_retrieve_header( $response, $name );
+			}
+			return '';
+		};
+
+		$server_hdr     = strtolower( $get_hdr( 'server' ) );
+		$cf_ray         = $get_hdr( 'cf-ray' );
+		$retry_after    = $get_hdr( 'retry-after' );
+		$fb_debug       = $get_hdr( 'x-fb-debug' );
+		$fb_r           = $get_hdr( 'x-fb-r' );
+		$amz_rid        = $get_hdr( 'x-amz-rid' );
+		$amz_cf         = $get_hdr( 'x-amz-cf-id' );
+		$sucuri_id      = $get_hdr( 'x-sucuri-id' );
+		$vercel_mit     = $get_hdr( 'x-vercel-mitigated' );
+		$vercel_chal    = $get_hdr( 'x-vercel-challenge-token' );
+		$vercel_id      = $get_hdr( 'x-vercel-id' );
+
+		if ( '' !== $cf_ray || '' !== $retry_after || '' !== $fb_debug || '' !== $fb_r || '' !== $amz_rid || '' !== $amz_cf || '' !== $sucuri_id || '' !== $vercel_mit || '' !== $vercel_chal ) {
+			return true;
+		}
+
+		if ( '' !== $vercel_id && in_array( $code, array( 403, 429 ), true ) ) {
+			return true;
+		}
+
+		if (
+			str_contains( $server_hdr, 'cloudflare' ) ||
+			str_contains( $server_hdr, 'akamai' ) ||
+			str_contains( $server_hdr, 'imunify' ) ||
+			str_contains( $server_hdr, 'ddos-guard' ) ||
+			str_contains( $server_hdr, 'proxygen' ) ||
+			str_contains( $server_hdr, 'vercel' )
+		) {
+			return true;
+		}
+
+		$walled_hosts = array( 'facebook.com', 'fb.com', 'instagram.com', 'threads.net', 'linkedin.com' );
+		foreach ( $walled_hosts as $wh ) {
+			if ( $host === $wh || str_ends_with( $host, '.' . $wh ) ) {
+				return in_array( $code, array( 400, 403, 429, 999 ), true );
+			}
+		}
+
+		return false;
+	}
+
+	private static function validate_external_url_ssrf( string $url ): bool|WP_Error {
+		$parts = wp_parse_url( $url );
+		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return new WP_Error( 'slg_invalid_url', SLG_I18n::t( 'URL non valido.', 'Invalid URL.' ) );
+		}
+
+		$scheme = strtolower( $parts['scheme'] );
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+			return new WP_Error( 'slg_bad_scheme', SLG_I18n::t( 'Schema URL non consentito.', 'URL scheme not allowed.' ) );
+		}
+
+		$host      = $parts['host'];
+		$site_host = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+		if ( '' !== $site_host && strtolower( $host ) === $site_host ) {
+			return true;
+		}
+
+		if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			if ( false === filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+				return new WP_Error( 'slg_private_ip', SLG_I18n::t( 'Indirizzo IP privato o riservato bloccato.', 'Private or reserved IP blocked.' ) );
+			}
+			return true;
+		}
+
+		$ips = gethostbynamel( $host );
+		if ( is_array( $ips ) ) {
+			foreach ( $ips as $ip ) {
+				if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+					return new WP_Error( 'slg_ssrf_dns', SLG_I18n::t( 'Risoluzione DNS verso rete interna bloccata.', 'Internal network DNS resolution blocked.' ) );
+				}
+			}
+		}
+
+		return true;
+	}
+
+	private static function persist_probe_result( array $row, array $probe, array $settings, array $rules, int $cycle_id ): string {
+		global $wpdb;
+
+		$table     = SLG_Database::links_table();
+		$now_mysql = current_time( 'mysql', true );
+		$now_ts    = time();
+		$http_code = $probe['http_code'];
+
+		if ( SLG_Exceptions::matches( (string) $row['url'], $http_code, $rules ) ) {
+			$wpdb->update(
+				$table,
+				array(
+					'status'              => 'ignored',
+					'http_code'           => $http_code,
+					'verification_method' => $probe['method'],
+					'latency_ms'          => $probe['latency_ms'],
+					'last_cycle_id'       => $cycle_id,
+					'last_checked_at'     => $now_mysql,
+					'last_error'          => '',
+				),
+				array( 'id' => (int) $row['id'] ),
+				array( '%s', '%d', '%s', '%d', '%d', '%s', '%s' ),
+				array( '%d' )
+			);
+			return 'ignored';
+		}
+
+		if ( ! empty( $probe['ok'] ) ) {
+			$wpdb->update(
+				$table,
+				array(
+					'status'               => 'healthy',
+					'http_code'            => $http_code,
+					'verification_method'  => $probe['method'],
+					'latency_ms'           => $probe['latency_ms'],
+					'waf_detected'         => 0,
+					'consecutive_failures' => 0,
+					'last_cycle_id'        => $cycle_id,
+					'first_failed_at'      => null,
+					'confirmed_at'         => null,
+					'last_checked_at'      => $now_mysql,
+					'last_error'           => '',
+				),
+				array( 'id' => (int) $row['id'] ),
+				array( '%s', '%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%s', '%s' ),
+				array( '%d' )
+			);
+			return 'healthy';
+		}
+
+		if ( ! empty( $settings['waf_grace_mode'] ) && ! empty( $probe['waf'] ) ) {
+			$wpdb->update(
+				$table,
+				array(
+					'status'               => 'waf_protected',
+					'http_code'            => $http_code,
+					'verification_method'  => $probe['method'],
+					'latency_ms'           => $probe['latency_ms'],
+					'waf_detected'         => 1,
+					'consecutive_failures' => 0,
+					'last_cycle_id'        => $cycle_id,
+					'first_failed_at'      => null,
+					'confirmed_at'         => null,
+					'last_checked_at'      => $now_mysql,
+					'last_error'           => $probe['error'],
+				),
+				array( 'id' => (int) $row['id'] ),
+				array( '%s', '%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%s', '%s' ),
+				array( '%d' )
+			);
+			return 'waf_protected';
+		}
+
+		$failures        = (int) $row['consecutive_failures'] + 1;
+		$first_failed_at = ! empty( $row['first_failed_at'] ) ? (string) $row['first_failed_at'] : $now_mysql;
+		$first_ts        = strtotime( $first_failed_at . ' UTC' ) ?: $now_ts;
+		$window_seconds  = max( 1, (int) $settings['confirmation_window_hours'] ) * HOUR_IN_SECONDS;
+		$min_failures    = max( 2, (int) $settings['min_consecutive_failures'] );
+
+		$is_confirmed = ( $failures >= $min_failures ) && ( ( $now_ts - $first_ts ) >= $window_seconds );
+		$new_status   = $is_confirmed ? 'confirmed_broken' : 'pending_recheck';
+		$confirmed_at = $is_confirmed ? ( ! empty( $row['confirmed_at'] ) ? $row['confirmed_at'] : $now_mysql ) : null;
+
+		$wpdb->update(
+			$table,
+			array(
+				'status'               => $new_status,
+				'http_code'            => $http_code,
+				'verification_method'  => $probe['method'],
+				'latency_ms'           => $probe['latency_ms'],
+				'waf_detected'         => 0,
+				'consecutive_failures' => $failures,
+				'last_cycle_id'        => $cycle_id,
+				'first_failed_at'      => $first_failed_at,
+				'confirmed_at'         => $confirmed_at,
+				'last_checked_at'      => $now_mysql,
+				'last_error'           => $probe['error'],
+			),
+			array( 'id' => (int) $row['id'] ),
+			array( '%s', '%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%s', '%s' ),
+			array( '%d' )
+		);
+		return $new_status;
+	}
+
+	/**
+	 * Re-verifies pending_recheck and confirmed_broken links in timeout-safe chunks.
+	 */
+	public static function recheck_pending( int $after_id = 0, bool $start_new = false ): array {
+		return self::process_targeted_queue( 'pending', array( 'pending_recheck', 'confirmed_broken' ), $after_id, $start_new );
+	}
+
+	/**
+	 * Verifies only unverified links in timeout-safe chunks with live progress and stop support.
+	 */
+	public static function verify_unverified( int $after_id = 0, bool $start_new = false ): array {
+		return self::process_targeted_queue( 'unverified', array( 'unverified' ), $after_id, $start_new );
+	}
+
+	/**
+	 * Shared chunked cursor queue processor for targeted pending rechecks and unverified link checks.
+	 */
+	private static function process_targeted_queue( string $mode, array $statuses, int $after_id, bool $start_new ): array {
+		global $wpdb;
+
+		if ( $start_new || 0 === $after_id ) {
+			self::clear_stop_flag();
+		} elseif ( self::is_stop_requested() ) {
+			$state = slg_get_runtime_state();
+			return array(
+				'status'        => 'stopped',
+				'stopped'       => true,
+				'checked'       => 0,
+				'healthy'       => (int) $state['recheck_healthy'],
+				'waf'           => (int) $state['recheck_waf'],
+				'still_pending' => (int) $state['recheck_still_pending'],
+				'last_id'       => $after_id,
+				'has_more'      => false,
+			);
+		}
+
+		$token = wp_generate_uuid4();
+		if ( false !== get_transient( self::MUTEX_KEY ) ) {
+			$state = slg_get_runtime_state();
+			return array(
+				'status'        => 'in_progress',
+				'checked'       => 0,
+				'healthy'       => (int) $state['recheck_healthy'],
+				'waf'           => (int) $state['recheck_waf'],
+				'still_pending' => (int) $state['recheck_still_pending'],
+				'last_id'       => $after_id,
+				'has_more'      => false,
+			);
+		}
+
+		set_transient( self::MUTEX_KEY, $token, self::MUTEX_TTL );
+		$started_at = microtime( true );
+
+		try {
+			$table        = SLG_Database::links_table();
+			$state        = slg_get_runtime_state();
+			$placeholders = implode( ',', array_fill( 0, count( $statuses ), '%s' ) );
+
+			if ( $start_new || 0 === $after_id || $mode !== (string) $state['scan_mode'] ) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed %s placeholders for status array.
+				$total_queue = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status IN ({$placeholders})", $statuses ) );
+				$state['scan_status']           = $total_queue > 0 ? 'running' : 'idle';
+				$state['scan_mode']             = $total_queue > 0 ? $mode : 'idle';
+				$state['stop_requested']        = false;
+				$state['scan_started_at']       = time();
+				$state['recheck_total']         = $total_queue;
+				$state['recheck_processed']     = 0;
+				$state['recheck_healthy']       = 0;
+				$state['recheck_waf']           = 0;
+				$state['recheck_still_pending'] = 0;
+				$state['last_notice']           = '';
+				update_option( SLG_STATE_KEY, $state, false );
+
+				if ( 0 === $total_queue ) {
+					$empty_notice = 'unverified' === $mode
+						? SLG_I18n::t( 'Nessun link da verificare in attesa.', 'No unverified links waiting.' )
+						: SLG_I18n::t( 'Nessun link in sospeso o rotto da ricontrollare.', 'No pending or broken links to recheck.' );
+					$state['last_notice'] = $empty_notice;
+					update_option( SLG_STATE_KEY, $state, false );
+					return array(
+						'status'        => 'completed',
+						'checked'       => 0,
+						'healthy'       => 0,
+						'waf'           => 0,
+						'still_pending' => 0,
+						'last_id'       => 0,
+						'has_more'      => false,
+						'notice'        => $empty_notice,
+					);
+				}
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed %s placeholders for status array.
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT * FROM {$table} WHERE status IN ({$placeholders}) AND id > %d ORDER BY id ASC LIMIT 20",
+					array_merge( $statuses, array( max( 0, $after_id ) ) )
+				),
+				ARRAY_A
+			);
+			if ( ! is_array( $rows ) ) {
+				$rows = array();
+			}
+
+			$settings = slg_get_settings();
+			$rules    = SLG_Exceptions::get_active_rules();
+			$cycle_id = max( 1, (int) $state['current_cycle_id'] );
+			$checked  = 0;
+			$stopped  = false;
+			$last_id  = $after_id;
+
+			foreach ( $rows as $row ) {
+				if ( self::is_stop_requested() ) {
+					$stopped = true;
+					break;
+				}
+				if ( $checked > 0 && ( microtime( true ) - $started_at ) >= 14 ) {
+					break;
+				}
+
+				$last_id = (int) $row['id'];
+				$probe   = self::probe_url_anti_false_positive( (string) $row['url'], $settings );
+				$outcome = self::persist_probe_result( $row, $probe, $settings, $rules, $cycle_id );
+
+				++$checked;
+				$state['recheck_processed'] = (int) $state['recheck_processed'] + 1;
+				if ( 'healthy' === $outcome || 'ignored' === $outcome ) {
+					$state['recheck_healthy'] = (int) $state['recheck_healthy'] + 1;
+				} elseif ( 'waf_protected' === $outcome ) {
+					$state['recheck_waf'] = (int) $state['recheck_waf'] + 1;
+				} else {
+					$state['recheck_still_pending'] = (int) $state['recheck_still_pending'] + 1;
+				}
+
+				if ( 0 === $checked % 3 ) {
+					update_option( SLG_STATE_KEY, $state, false );
+				}
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed %s placeholders for status array.
+			$remaining = (int) $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COUNT(*) FROM {$table} WHERE status IN ({$placeholders}) AND id > %d",
+					array_merge( $statuses, array( $last_id ) )
+				)
+			);
+			$has_more  = ! $stopped && $remaining > 0 && ! empty( $rows );
+			$total_rec = max( (int) $state['recheck_total'], (int) $state['recheck_processed'] + $remaining );
+			$proc_rec  = (int) $state['recheck_processed'];
+			$h_cnt     = (int) $state['recheck_healthy'];
+			$w_cnt     = (int) $state['recheck_waf'];
+			$p_cnt     = (int) $state['recheck_still_pending'];
+
+			if ( $stopped ) {
+				$notice = 'unverified' === $mode
+					? sprintf(
+						SLG_I18n::t(
+							'Verifica interrotta manualmente: verificati %d / %d link (%d sani, %d protetti WAF, %d in sospeso/rotti).',
+							'Check stopped manually: verified %d / %d links (%d healthy, %d WAF protected, %d pending/broken).'
+						),
+						$proc_rec,
+						$total_rec,
+						$h_cnt,
+						$w_cnt,
+						$p_cnt
+					)
+					: sprintf(
+						SLG_I18n::t(
+							'Ricontrollo interrotto manualmente: verificati %d / %d link (%d sani, %d protetti WAF, %d ancora in sospeso/rotti).',
+							'Recheck stopped manually: verified %d / %d links (%d healthy, %d WAF protected, %d still pending/broken).'
+						),
+						$proc_rec,
+						$total_rec,
+						$h_cnt,
+						$w_cnt,
+						$p_cnt
+					);
+				$state['scan_status']    = 'idle';
+				$state['scan_mode']      = 'idle';
+				$state['stop_requested'] = true;
+				$state['last_notice']    = $notice;
+				update_option( SLG_STATE_KEY, $state, false );
+
+				return array(
+					'status'        => 'stopped',
+					'stopped'       => true,
+					'checked'       => $checked,
+					'healthy'       => $h_cnt,
+					'waf'           => $w_cnt,
+					'still_pending' => $p_cnt,
+					'last_id'       => $last_id,
+					'has_more'      => false,
+					'notice'        => $notice,
+				);
+			}
+
+			if ( $has_more ) {
+				$state['scan_status']   = 'running';
+				$state['scan_mode']     = $mode;
+				$state['recheck_total'] = $total_rec;
+				update_option( SLG_STATE_KEY, $state, false );
+
+				return array(
+					'status'        => 'in_progress',
+					'checked'       => $checked,
+					'healthy'       => $h_cnt,
+					'waf'           => $w_cnt,
+					'still_pending' => $p_cnt,
+					'last_id'       => $last_id,
+					'has_more'      => true,
+				);
+			}
+
+			$notice = 'unverified' === $mode
+				? sprintf(
+					SLG_I18n::t(
+						'Verifica completata: verificati %d / %d link (%d sani, %d protetti WAF, %d in sospeso/rotti).',
+						'Verification completed: checked %d / %d links (%d healthy, %d WAF protected, %d pending/broken).'
+					),
+					$proc_rec,
+					$total_rec,
+					$h_cnt,
+					$w_cnt,
+					$p_cnt
+				)
+				: sprintf(
+					SLG_I18n::t(
+						'Ricontrollo completato: verificati %d / %d link (%d sani, %d protetti WAF, %d ancora in sospeso/rotti).',
+						'Recheck completed: verified %d / %d links (%d healthy, %d WAF protected, %d still pending/broken).'
+					),
+					$proc_rec,
+					$total_rec,
+					$h_cnt,
+					$w_cnt,
+					$p_cnt
+				);
+			$state['scan_status']    = 'idle';
+			$state['scan_mode']      = 'idle';
+			$state['stop_requested'] = false;
+			$state['recheck_total']  = $total_rec;
+			$state['last_notice']    = $notice;
+			update_option( SLG_STATE_KEY, $state, false );
+
+			SLG_Logger::log(
+				'INFO',
+				'unverified' === $mode
+					? SLG_I18n::t( 'Verifica link da verificare completata', 'Unverified link check completed' )
+					: SLG_I18n::t( 'Ricontrollo link in sospeso completato', 'Pending link recheck completed' ),
+				$notice
+			);
+			SLG_Mailer::maybe_send_confirmed_report();
+
+			return array(
+				'status'        => 'completed',
+				'checked'       => $checked,
+				'healthy'       => $h_cnt,
+				'waf'           => $w_cnt,
+				'still_pending' => $p_cnt,
+				'last_id'       => $last_id,
+				'has_more'      => false,
+				'notice'        => $notice,
+			);
+		} finally {
+			if ( get_transient( self::MUTEX_KEY ) === $token ) {
+				delete_transient( self::MUTEX_KEY );
+			}
+		}
+	}
+
+	private static function get_links_due_in_cycle( int $cycle_id, int $limit ): array {
+		global $wpdb;
+		$table = SLG_Database::links_table();
+		$limit = max( 10, min( 150, $limit ) );
+		// Prioritize unverified & healthy first so one slow timeout does not starve fast links, while still rechecking pending_recheck.
+		return $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT * FROM {$table} WHERE status != 'ignored' AND last_cycle_id < %d ORDER BY FIELD(status, 'unverified', 'healthy', 'waf_protected', 'pending_recheck', 'confirmed_broken'), id ASC LIMIT %d",
+				$cycle_id,
+				$limit
+			),
+			ARRAY_A
+		) ?: array();
+	}
+}
