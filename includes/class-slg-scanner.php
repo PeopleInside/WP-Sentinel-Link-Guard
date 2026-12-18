@@ -356,18 +356,6 @@ final class SLG_Scanner {
 				$state['scan_processed_links'] = $processed;
 				update_option( SLG_STATE_KEY, $state, false );
 
-				SLG_Logger::log(
-					'INFO',
-					SLG_I18n::t( 'Scansione in corso', 'Scan in progress' ),
-					sprintf(
-						SLG_I18n::t( 'Avanzamento: %d / %d link verificati (%d%%). Prossimo blocco pianificato.', 'Progress: %d / %d links checked (%d%%). Next chunk scheduled.' ),
-						$processed,
-						$total,
-						$percent
-					),
-					(int) round( ( microtime( true ) - $started_at ) * 1000 )
-				);
-
 				// Always schedule WP-Cron continuation so scans finish even if the browser tab is closed or refreshed.
 				SLG_Cron::schedule_continuation();
 
@@ -1451,20 +1439,49 @@ final class SLG_Scanner {
 	 * Re-verifies pending_recheck and confirmed_broken links in timeout-safe chunks.
 	 */
 	public static function recheck_pending( int $after_id = 0, bool $start_new = false ): array {
-		return self::process_targeted_queue( 'pending', array( 'pending_recheck', 'confirmed_broken' ), $after_id, $start_new );
+		return self::process_targeted_queue( 'pending', array( 'pending_recheck', 'confirmed_broken' ), $after_id, $start_new, true );
+	}
+
+	/**
+	 * Lightweight scheduled WP-Cron recheck restricted strictly to pending_recheck links.
+	 * Exits silently when no pending links exist so it never wastes server requests or floods logs.
+	 */
+	public static function recheck_pending_scheduled( int $after_id = 0, bool $start_new = false ): array {
+		global $wpdb;
+		if ( $start_new || 0 === $after_id ) {
+			$table = SLG_Database::links_table();
+			$count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} WHERE status = 'pending_recheck'" );
+			if ( 0 === $count ) {
+				return array(
+					'status'        => 'skipped',
+					'checked'       => 0,
+					'healthy'       => 0,
+					'waf'           => 0,
+					'still_pending' => 0,
+					'last_id'       => 0,
+					'has_more'      => false,
+				);
+			}
+		}
+
+		$result = self::process_targeted_queue( 'pending', array( 'pending_recheck' ), $after_id, $start_new, false );
+		if ( ! empty( $result['has_more'] ) && empty( $result['stopped'] ) ) {
+			SLG_Cron::schedule_pending_continuation( (int) ( $result['last_id'] ?? 0 ) );
+		}
+		return $result;
 	}
 
 	/**
 	 * Verifies only unverified links in timeout-safe chunks with live progress and stop support.
 	 */
 	public static function verify_unverified( int $after_id = 0, bool $start_new = false ): array {
-		return self::process_targeted_queue( 'unverified', array( 'unverified' ), $after_id, $start_new );
+		return self::process_targeted_queue( 'unverified', array( 'unverified' ), $after_id, $start_new, true );
 	}
 
 	/**
 	 * Shared chunked cursor queue processor for targeted pending rechecks and unverified link checks.
 	 */
-	private static function process_targeted_queue( string $mode, array $statuses, int $after_id, bool $start_new ): array {
+	private static function process_targeted_queue( string $mode, array $statuses, int $after_id, bool $start_new, bool $interactive = true ): array {
 		global $wpdb;
 
 		if ( $start_new || 0 === $after_id ) {
@@ -1696,10 +1713,12 @@ final class SLG_Scanner {
 				'INFO',
 				'unverified' === $mode
 					? SLG_I18n::t( 'Verifica link da verificare completata', 'Unverified link check completed' )
-					: SLG_I18n::t( 'Ricontrollo link in sospeso completato', 'Pending link recheck completed' ),
+					: ( $interactive
+						? SLG_I18n::t( 'Ricontrollo link in sospeso completato', 'Pending link recheck completed' )
+						: SLG_I18n::t( 'Ricontrollo dedicato link in riconferma completato', 'Dedicated pending recheck completed' ) ),
 				$notice
 			);
-			SLG_Mailer::maybe_send_confirmed_report( true );
+			SLG_Mailer::maybe_send_confirmed_report( $interactive );
 
 			return array(
 				'status'        => 'completed',

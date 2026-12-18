@@ -11,6 +11,8 @@ global $wpdb;
 
 wp_clear_scheduled_hook( 'slg_scheduled_scan_hook' );
 wp_clear_scheduled_hook( 'slg_continue_scan_hook' );
+wp_clear_scheduled_hook( 'slg_pending_recheck_hook' );
+wp_clear_scheduled_hook( 'slg_pending_recheck_continue_hook' );
 wp_clear_scheduled_hook( 'slg_daily_maintenance_hook' );
 
 delete_option( 'slg_settings' );

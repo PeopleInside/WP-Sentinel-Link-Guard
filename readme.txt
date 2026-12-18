@@ -5,7 +5,7 @@ Tags: broken links, link checker, seo, security, wp-cron, github-updater
 Requires at least: 7.2
 Tested up to: 7.2
 Requires PHP: 8.5
-Stable tag: 1.1.6
+Stable tag: 1.1.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -41,6 +41,19 @@ Many servers and CDNs return `403`/`405` to `HEAD` requests, block bot User-Agen
 No. Each scan pass operates inside an 18-second PHP execution budget and seamlessly resumes via `slg_continue_scan_hook` (WP-Cron) or live REST polling until 100% of indexed links are verified.
 
 == Changelog ==
+
+= 1.1.7 =
+* **Customizable Re-Confirmation Window (Presets + Custom)**: Choose `24h`, `48h`, `72h`, `7 days`, `14 days`, `30 days`, or a custom duration (`hours`/`days`, up to 90 days / 2160h) in Settings before a link is flagged as confirmed broken and emailed.
+* **Dynamic Info Boxes in Pending, Confirmed & Unverified Views**: Clearly explains how re-confirmation works, active scan frequency + next run, pass/fail outcomes, and explicitly highlights custom re-confirmation periods, plus per-row elapsed waiting timers (`attesa: X / Y`).
+* **Dedicated Guide Tab**: Added an integrated IT/EN **Guide** tab showing active settings, the difference between *Unverified*, *Pending recheck*, and *Confirmed broken*, the complete re-confirmation lifecycle, and all link statuses.
+* **Guided Exceptions & Permanent/Temporary Controls**: Upgraded the **Exceptions** tab with a creation guide, dynamic hints/examples per rule type, explicit **Permanent** vs **Temporary** duration controls, reason column, expiration badges, immediate `exact_url` sync, and automatic restoration on disable/delete. Renamed row action **Timed ignore** to **Add to exceptions**.
+* **Clean Scan Logs (No Progress Spam)**: Removed per-chunk `Scan in progress` percentage entries so Scan Logs only show start, completion, manual stops, alerts, errors, and exception actions (legacy intermediate rows are cleaned on upgrade).
+* **Optional Dedicated Pending Recheck Cron**: Keeps *At the next scheduled full scan* as default, with an optional lightweight WP-Cron schedule (`every 6h`, `12h`, `24h`, `48h`) that checks only `pending_recheck` links (0 HTTP requests when none are pending) so shorter windows work even with weekly full scans.
+* **Timing Clarity & Highlighted Settings Links**: Shows clear warnings when the confirmation window is shorter than the scan/recheck interval (live preview in Settings). Clicking **Edit settings** from Overview/Pending/Guide scrolls to and highlights the exact row to change.
+* **Full IT / EN Localization Polish**: Translated link status labels in Overview/Detected Links tables and localized exception form example placeholders (`example.com` vs `esempio.com`).
+* **Previously Reported Reminder in Emails & Guide FAQ**: New broken-link alert emails now include already-reported links below in a muted gray reminder box (with original report date, never triggering standalone repeat emails or resetting cooldowns). Added a bilingual FAQ section in the **Guide** tab explaining email deduplication, scan/recheck timing, languages, exceptions, and clean logs.
+* **Unsaved Settings Warning**: Displays a sticky **Save settings** bar, an in-page confirmation dialog when switching tabs/links, and a browser leave warning if Settings are modified without saving.
+* **Readable Email Durations**: HTML reports now format confirmation windows naturally (e.g., *7 days (168 hours)*).
 
 = 1.1.6 =
 * **Automatic Removed/Replaced Link Pruning**: Hooks `save_post`, `before_delete_post`, `wp_trash_post`, `transition_post_status`, and `wp_update_nav_menu_item` to re-index and prune old links immediately when posts are edited, replaced, unpublished, or deleted—plus orphan pruning in full scans and before rechecks.
@@ -100,6 +113,9 @@ No. Each scan pass operates inside an 18-second PHP execution budget and seamles
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.1.7 =
+Adds preset and custom re-confirmation windows (up to 90 days), dynamic info boxes on Pending/Confirmed/Unverified tabs, a full bilingual Guide tab, guided Permanent/Temporary Exceptions management, renames "Timed ignore" to "Add to exceptions", and cleans Scan Logs to record only start/end/errors/actions (no per-chunk percentages).
 
 = 1.1.6 =
 Requires PHP 8.5+. Automatically prunes removed/replaced links when posts are saved or rechecked, eliminates false 10002ms IP-block timeouts via Browser Verification, enforces a strict 6-month (4320h) minimum email cooldown per broken link, and adds customizable timed Ignore buttons per link.

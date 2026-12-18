@@ -5,7 +5,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class SLG_Database {
 
-	public const DB_VERSION = '1.1.6';
+	public const DB_VERSION = '1.1.7';
 
 	public static function links_table(): string {
 		global $wpdb;
@@ -137,8 +137,15 @@ final class SLG_Database {
 			update_option( SLG_STATE_KEY, $state, false );
 		}
 		wp_clear_scheduled_hook( 'slg_continue_scan_hook' );
+		wp_clear_scheduled_hook( 'slg_pending_recheck_continue_hook' );
 		delete_transient( 'slg_scan_mutex' );
 		delete_transient( 'slg_stop_flag' );
+
+		// Remove noisy historical per-chunk progress log rows introduced by earlier versions.
+		$wpdb->query(
+			"DELETE FROM {$logs}
+			 WHERE event IN ('Scansione in corso', 'Scan in progress')"
+		);
 
 		update_option( 'slg_db_version', self::DB_VERSION, false );
 	}

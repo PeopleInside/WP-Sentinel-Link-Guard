@@ -130,7 +130,36 @@ final class SLG_Exceptions {
 			SLG_I18n::t( 'Eccezione aggiunta', 'Exception rule added' ),
 			sprintf( '%s: %s', $type, $clean_value )
 		);
-		return (int) $wpdb->insert_id;
+
+		$rule_id = (int) $wpdb->insert_id;
+
+		// Immediately mark matching exact_url links as ignored so tables and counters reflect the new rule right away.
+		if ( 'exact_url' === $type ) {
+			$links_table = SLG_Database::links_table();
+			$url_hash    = hash( 'sha256', untrailingslashit( $clean_value ) );
+			$url_hash_tr = hash( 'sha256', trailingslashit( $clean_value ) );
+			$url_hash_ex = hash( 'sha256', $clean_value );
+			$hashes      = array_values( array_unique( array( $url_hash, $url_hash_tr, $url_hash_ex ) ) );
+			$ph          = implode( ',', array_fill( 0, count( $hashes ), '%s' ) );
+			$label       = null !== $expires_at && '' !== $expires_at
+				? SLG_I18n::t( 'Eccezione temporanea', 'Temporary exception' )
+				: SLG_I18n::t( 'Eccezione permanente', 'Permanent exception' );
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed %s placeholders for hash array.
+			$wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$links_table}
+					 SET status = 'ignored',
+					     consecutive_failures = 0,
+					     first_failed_at = NULL,
+					     confirmed_at = NULL,
+					     last_error = %s
+					 WHERE url_hash IN ({$ph})",
+					array_merge( array( $label ), $hashes )
+				)
+			);
+		}
+
+		return $rule_id;
 	}
 
 	/**
@@ -153,8 +182,11 @@ final class SLG_Exceptions {
 		$expires_at  = $hours > 0 ? gmdate( 'Y-m-d H:i:s', time() + ( $hours * HOUR_IN_SECONDS ) ) : null;
 		$exc_table   = SLG_Database::exceptions_table();
 		$clean_label = $hours > 0
-			? sprintf( SLG_I18n::t( 'Ignorato temporaneamente (%d ore)', 'Temporarily ignored (%d hours)' ), $hours )
-			: SLG_I18n::t( 'Ignorato permanentemente', 'Permanently ignored' );
+			? sprintf(
+				SLG_I18n::t( 'Eccezione temporanea (%s)', 'Temporary exception (%s)' ),
+				SLG_I18n::format_confirmation_window( $hours )
+			)
+			: SLG_I18n::t( 'Eccezione permanente', 'Permanent exception' );
 		$final_reason = '' !== trim( $reason ) ? trim( $reason ) : $clean_label;
 
 		$existing_id = $wpdb->get_var(
@@ -201,11 +233,9 @@ final class SLG_Exceptions {
 		);
 
 		$notice = sprintf(
-			SLG_I18n::t( 'Link ignorato (%s): %s', 'Link ignored (%s): %s' ),
+			SLG_I18n::t( 'Link aggiunto alle eccezioni (%s): %s', 'Link added to exceptions (%s): %s' ),
 			$hours > 0
-				? ( $hours >= 24 && 0 === $hours % 24
-					? sprintf( SLG_I18n::t( '%d giorni', '%d days' ), (int) ( $hours / 24 ) )
-					: sprintf( SLG_I18n::t( '%d ore', '%d hours' ), $hours ) )
+				? SLG_I18n::format_confirmation_window( $hours )
 				: SLG_I18n::t( 'permanente', 'permanent' ),
 			$url
 		);
@@ -215,7 +245,9 @@ final class SLG_Exceptions {
 
 		SLG_Logger::log(
 			'INFO',
-			SLG_I18n::t( 'Link ignorato temporaneamente', 'Link ignored' ),
+			$hours > 0
+				? SLG_I18n::t( 'Eccezione temporanea aggiunta', 'Temporary exception added' )
+				: SLG_I18n::t( 'Eccezione permanente aggiunta', 'Permanent exception added' ),
 			$notice
 		);
 
@@ -292,6 +324,39 @@ final class SLG_Exceptions {
 		return $restored;
 	}
 
+	public static function restore_unmatched_ignored_links(): int {
+		global $wpdb;
+		$links_table  = SLG_Database::links_table();
+		$active_rules = self::get_active_rules();
+		$ignored_rows = $wpdb->get_results(
+			"SELECT id, url, http_code FROM {$links_table} WHERE status = 'ignored'",
+			ARRAY_A
+		) ?: array();
+
+		$restored = 0;
+		foreach ( $ignored_rows as $r ) {
+			$code = isset( $r['http_code'] ) ? (int) $r['http_code'] : null;
+			if ( ! self::matches( (string) $r['url'], $code, $active_rules ) ) {
+				$wpdb->update(
+					$links_table,
+					array(
+						'status'               => 'unverified',
+						'consecutive_failures' => 0,
+						'first_failed_at'      => null,
+						'confirmed_at'         => null,
+						'last_error'           => '',
+					),
+					array( 'id' => (int) $r['id'] ),
+					array( '%s', '%d', '%s', '%s', '%s' ),
+					array( '%d' )
+				);
+				++$restored;
+			}
+		}
+
+		return $restored;
+	}
+
 	public static function toggle_rule( int $id ): bool {
 		global $wpdb;
 		$table   = SLG_Database::exceptions_table();
@@ -300,12 +365,20 @@ final class SLG_Exceptions {
 			return false;
 		}
 		$next = ( (int) $current === 1 ) ? 0 : 1;
-		return false !== $wpdb->update( $table, array( 'enabled' => $next ), array( 'id' => $id ), array( '%d' ), array( '%d' ) );
+		$ok   = false !== $wpdb->update( $table, array( 'enabled' => $next ), array( 'id' => $id ), array( '%d' ), array( '%d' ) );
+		if ( $ok && 0 === $next ) {
+			self::restore_unmatched_ignored_links();
+		}
+		return $ok;
 	}
 
 	public static function delete_rule( int $id ): bool {
 		global $wpdb;
 		$table = SLG_Database::exceptions_table();
-		return false !== $wpdb->delete( $table, array( 'id' => $id ), array( '%d' ) );
+		$ok    = false !== $wpdb->delete( $table, array( 'id' => $id ), array( '%d' ) );
+		if ( $ok ) {
+			self::restore_unmatched_ignored_links();
+		}
+		return $ok;
 	}
 }

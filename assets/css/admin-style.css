@@ -5,6 +5,7 @@
   --slg-text: #0f172a;
   --slg-muted: #475569;
   --slg-accent: #2563eb;
+  --slg-warn: #b45309;
   --slg-danger: #dc2626;
   --slg-ok: #16a34a;
 }
@@ -16,6 +17,7 @@
   --slg-text: #f8fafc;
   --slg-muted: #94a3b8;
   --slg-accent: #3b82f6;
+  --slg-warn: #fbbf24;
   --slg-danger: #f87171;
   --slg-ok: #4ade80;
 }
@@ -28,6 +30,7 @@
     --slg-text: #f8fafc;
     --slg-muted: #94a3b8;
     --slg-accent: #3b82f6;
+    --slg-warn: #fbbf24;
     --slg-danger: #f87171;
     --slg-ok: #4ade80;
   }
@@ -291,3 +294,378 @@ a.slg-metric-link:focus {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.slg-info-box-warn {
+  border-left-color: var(--slg-warn);
+}
+
+.slg-info-box-danger {
+  border-left-color: var(--slg-danger);
+}
+
+.slg-info-box-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.slg-info-box-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  list-style: disc;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.48;
+}
+
+.slg-info-box-links {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.slg-info-box-links a {
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.slg-info-box-links a:hover {
+  text-decoration: underline;
+}
+
+.slg-inline-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--slg-warn);
+  color: var(--slg-warn);
+  line-height: 1.4;
+}
+
+.slg-reconfirm-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.slg-reconfirm-custom-wrap,
+.slg-exc-temp-wrap,
+.slg-exc-custom-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slg-pending-meta {
+  font-size: 11px;
+  color: var(--slg-warn);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.slg-card-box {
+  background: var(--slg-surface);
+  border: 1px solid var(--slg-border);
+  border-radius: 8px;
+  padding: 16px 18px;
+}
+
+.slg-guide-wrap {
+  display: grid;
+  gap: 18px;
+}
+
+.slg-guide-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.slg-guide-summary > div {
+  background: var(--slg-bg);
+  border: 1px solid var(--slg-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 3px;
+}
+
+.slg-guide-summary-label {
+  font-size: 11px;
+  color: var(--slg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.slg-guide-section {
+  background: var(--slg-surface);
+  border: 1px solid var(--slg-border);
+  border-radius: 8px;
+  padding: 16px 18px;
+}
+
+.slg-guide-section h2 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  color: var(--slg-text);
+}
+
+.slg-guide-lead {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--slg-muted);
+  line-height: 1.5;
+}
+
+.slg-guide-compare {
+  margin-top: 4px;
+}
+
+.slg-guide-flow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.slg-guide-step {
+  background: var(--slg-bg);
+  border: 1px solid var(--slg-border);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.slg-guide-step p {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--slg-muted);
+}
+
+.slg-guide-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  margin-right: 6px;
+  border-radius: 4px;
+  background: var(--slg-accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.slg-guide-note {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--slg-bg);
+  border: 1px solid var(--slg-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--slg-text);
+}
+
+.slg-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.slg-guide-grid-2 {
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+}
+
+.slg-guide-card {
+  background: var(--slg-bg);
+  border: 1px solid var(--slg-border);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.slg-guide-card p {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--slg-muted);
+}
+
+.slg-guide-tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--slg-border);
+  color: var(--slg-text);
+  white-space: nowrap;
+}
+
+.slg-guide-tag.is-ok {
+  border-color: var(--slg-ok);
+  color: var(--slg-ok);
+}
+
+.slg-guide-tag.is-accent {
+  border-color: var(--slg-accent);
+  color: var(--slg-accent);
+}
+
+.slg-guide-tag.is-warn {
+  border-color: var(--slg-warn);
+  color: var(--slg-warn);
+}
+
+.slg-guide-tag.is-danger {
+  border-color: var(--slg-danger);
+  color: var(--slg-danger);
+}
+
+.slg-guide-tag.is-neutral,
+.slg-guide-tag.is-muted {
+  color: var(--slg-muted);
+}
+
+.slg-timing-note {
+  margin: 8px 0 0;
+  padding: 9px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--slg-border);
+  border-left: 4px solid var(--slg-accent);
+  background: var(--slg-surface);
+  color: var(--slg-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.slg-timing-note.is-warning {
+  border-left-color: var(--slg-warn);
+  border-color: color-mix(in srgb, var(--slg-warn) 45%, var(--slg-border));
+  background: color-mix(in srgb, var(--slg-warn) 8%, var(--slg-bg));
+}
+
+@keyframes slgSettingPulse {
+  0% {
+    background-color: color-mix(in srgb, var(--slg-warn) 26%, transparent);
+    box-shadow: inset 4px 0 0 var(--slg-warn);
+  }
+  50% {
+    background-color: color-mix(in srgb, var(--slg-warn) 14%, transparent);
+    box-shadow: inset 4px 0 0 var(--slg-warn);
+  }
+  100% {
+    background-color: color-mix(in srgb, var(--slg-warn) 10%, transparent);
+    box-shadow: inset 4px 0 0 var(--slg-warn);
+  }
+}
+
+tr.slg-setting-highlight > th,
+tr.slg-setting-highlight > td {
+  background-color: color-mix(in srgb, var(--slg-warn) 10%, transparent);
+  transition: background-color 0.35s ease, box-shadow 0.35s ease;
+  animation: slgSettingPulse 1.4s ease-out 2;
+}
+
+tr.slg-setting-highlight > th {
+  box-shadow: inset 4px 0 0 var(--slg-warn);
+  padding-left: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--slg-warn) 40%, var(--slg-border));
+  border-bottom: 1px solid color-mix(in srgb, var(--slg-warn) 40%, var(--slg-border));
+}
+
+tr.slg-setting-highlight > td {
+  border-top: 1px solid color-mix(in srgb, var(--slg-warn) 40%, var(--slg-border));
+  border-bottom: 1px solid color-mix(in srgb, var(--slg-warn) 40%, var(--slg-border));
+}
+
+.slg-unsaved-bar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--slg-warn) 55%, var(--slg-border));
+  border-left: 4px solid var(--slg-warn);
+  background: var(--slg-surface);
+  color: var(--slg-text);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+}
+
+.slg-unsaved-bar[hidden] {
+  display: none;
+}
+
+.slg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.slg-modal-backdrop[hidden] {
+  display: none;
+}
+
+.slg-modal-card {
+  width: 100%;
+  max-width: 440px;
+  border-radius: 10px;
+  border: 1px solid var(--slg-border);
+  background: var(--slg-bg);
+  color: var(--slg-text);
+  padding: 20px 22px;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.28);
+}
+
+.slg-modal-card h2 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  color: var(--slg-text);
+}
+
+.slg-modal-card p {
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--slg-muted);
+}
+
+.slg-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.slg-btn-danger-outline {
+  border-color: var(--slg-danger) !important;
+  color: var(--slg-danger) !important;
+  background: transparent !important;
+}
+
+.slg-btn-danger-outline:hover {
+  background: var(--slg-danger) !important;
+  color: #ffffff !important;
+}
+
