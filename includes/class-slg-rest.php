@@ -78,6 +78,36 @@ final class SLG_Rest {
 
 		register_rest_route(
 			self::REST_NAMESPACE,
+			'/browser-verify',
+			array(
+				'methods'             => WP_REST_Server::CREATABLE,
+				'callback'            => array( self::class, 'browser_verify' ),
+				'permission_callback' => array( self::class, 'can_manage' ),
+			)
+		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/ignore-link',
+			array(
+				'methods'             => WP_REST_Server::CREATABLE,
+				'callback'            => array( self::class, 'ignore_link' ),
+				'permission_callback' => array( self::class, 'can_manage' ),
+			)
+		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/test-email',
+			array(
+				'methods'             => WP_REST_Server::CREATABLE,
+				'callback'            => array( self::class, 'test_email' ),
+				'permission_callback' => array( self::class, 'can_manage' ),
+			)
+		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
 			'/exceptions',
 			array(
 				array(
@@ -149,6 +179,45 @@ final class SLG_Rest {
 		$state['last_notice'] = '';
 		update_option( SLG_STATE_KEY, $state, false );
 		return rest_ensure_response( array( 'dismissed' => true ) );
+	}
+
+	public static function browser_verify( WP_REST_Request $request ): WP_REST_Response {
+		$results = $request->get_param( 'results' );
+		if ( ! is_array( $results ) ) {
+			$results = array();
+		}
+		$summary = SLG_Scanner::apply_browser_verification( $results );
+		return rest_ensure_response(
+			array_merge( $summary, SLG_Cron::get_live_status_payload() )
+		);
+	}
+
+	public static function ignore_link( WP_REST_Request $request ): WP_REST_Response|WP_Error {
+		$link_id        = max( 0, (int) $request->get_param( 'link_id' ) );
+		$duration_hours = max( 0, min( 43800, (int) $request->get_param( 'duration_hours' ) ) );
+		$reason         = sanitize_text_field( (string) $request->get_param( 'reason' ) );
+
+		$res = SLG_Exceptions::add_temporary_url_ignore( $link_id, $duration_hours, $reason );
+		if ( false === $res ) {
+			return new WP_Error(
+				'slg_ignore_failed',
+				SLG_I18n::t( 'Impossibile ignorare il link selezionato.', 'Unable to ignore the selected link.' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return rest_ensure_response(
+			array_merge( $res, SLG_Cron::get_live_status_payload() )
+		);
+	}
+
+	public static function test_email( WP_REST_Request $request ): WP_REST_Response|WP_Error {
+		$recipients = sanitize_text_field( (string) $request->get_param( 'recipients' ) );
+		$res        = SLG_Mailer::send_test_email( '' !== trim( $recipients ) ? $recipients : null );
+		if ( is_wp_error( $res ) ) {
+			return $res;
+		}
+		return rest_ensure_response( $res );
 	}
 
 	public static function create_exception( WP_REST_Request $request ): WP_REST_Response|WP_Error {

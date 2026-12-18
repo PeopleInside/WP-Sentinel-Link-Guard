@@ -3,10 +3,10 @@
  * Plugin Name:       Sentinel Link Guard
  * Plugin URI:        https://github.com/PeopleInside/WP-Sentinel-Link-Guard
  * Description:       Production-ready anti-false-positive broken link monitor for WordPress 7.2 with chunked timeout-free scanning, multi-hour/day re-confirmation, selective email reports, default dashboard widget, exceptions manager, OS light/dark theme, GitHub auto-updates, and self-cleaning logs.
- * Version:           1.1.5
+ * Version:           1.1.6
  * Requires at least: 7.2
  * Tested up to:      7.2
- * Requires PHP:      8.0
+ * Requires PHP:      8.5
  * Author:            peopleinside
  * Author URI:        https://github.com/PeopleInside
  * Update URI:        https://github.com/PeopleInside/WP-Sentinel-Link-Guard
@@ -19,7 +19,7 @@ declare(strict_types=1);
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SLG_VERSION', '1.1.5' );
+define( 'SLG_VERSION', '1.1.6' );
 define( 'SLG_PLUGIN_FILE', __FILE__ );
 define( 'SLG_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SLG_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -57,7 +57,7 @@ function slg_get_default_settings(): array {
 		'email_enabled'              => true,
 		'email_recipients'           => (string) get_option( 'admin_email', '' ),
 		'email_only_after_confirm'   => true,
-		'email_cooldown_hours'       => 24,
+		'email_cooldown_hours'       => 4320,     // 180 days (6 months) minimum deduplication window
 		'log_retention_days'         => 14,
 		'log_max_entries'            => 500,
 		'auto_clean_logs'            => true,
@@ -149,6 +149,7 @@ add_action(
 	static function (): void {
 		SLG_Database::maybe_upgrade();
 		SLG_Cron::init();
+		SLG_Scanner::init_hooks();
 		SLG_Updater::init();
 		SLG_Dashboard_Widget::init();
 		SLG_Rest::init();

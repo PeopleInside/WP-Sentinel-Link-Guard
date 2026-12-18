@@ -252,13 +252,29 @@ a.slg-metric-link:focus {
   font-size: 12px;
 }
 
-.slg-source-actions a {
+.slg-source-actions a,
+.slg-source-actions .button-link {
   text-decoration: none;
   font-weight: 500;
+  font-size: 12px;
+  cursor: pointer;
 }
 
-.slg-source-actions a:hover {
+.slg-source-actions a:hover,
+.slg-source-actions .button-link:hover {
   text-decoration: underline;
+}
+
+.slg-ignore-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: var(--slg-surface);
+  border: 1px solid var(--slg-border);
+  border-radius: 6px;
 }
 
 .slg-widget-schedule {

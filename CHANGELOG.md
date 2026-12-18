@@ -2,6 +2,17 @@
 
 All notable changes to **Sentinel Link Guard** will be documented in this file.
 
+## [1.1.6] - 2026-12-18
+### Added
+- **Live Post/Menu Sync & Orphan Pruning**: Hooks `save_post`, `before_delete_post`, `wp_trash_post`, `transition_post_status`, and `wp_update_nav_menu_item` to remove deleted/replaced URLs immediately, plus full orphan cleanup during indexing and pre-sync before `recheck_pending()` / `verify_unverified()`.
+- **Browser Reachability Verification for Server Timeout False Positives**: Added `probe_direct_browser_curl()`, `SLG_Scanner::get_browser_verify_candidates()`, and `POST /sentinel-link-guard/v1/browser-verify` so working sites returning `cURL error 28: Connection timed out after 10002 milliseconds` due to shared-hosting IP blocking are verified directly from the admin browser and preserved as `waf_protected` (`Browser (IP block)`), while dead DNS (`cURL error 6`) and HTTP `4xx/5xx` still fail reliably.
+- **Adaptive Neutral Light/Dark HTML Emails & Settings Test Email**: Upgraded `SLG_Mailer::build_html_report()` with `prefers-color-scheme: dark` neutral styling and added `SLG_Mailer::send_test_email()` (`POST /sentinel-link-guard/v1/test-email`) + **Send test email** button in Settings to send a safe simulation email with working example links.
+- **Customizable Per-Link Timed Ignore**: Added `expires_at` to `wp_slg_exceptions`, `SLG_Exceptions::add_temporary_url_ignore()`, `SLG_Exceptions::reactivate_expired_rules()`, `POST /sentinel-link-guard/v1/ignore-link`, and per-row **Ignore...** presets (`24h`, `7d`, `30d`, `90d`, `6 months`, `Forever`, or custom duration).
+
+### Changed
+- **Minimum 6-Month Email Cooldown**: Raised `email_cooldown_hours` minimum and default to `4320` hours (180 days) and backed it with persistent `slg_email_history` SHA-256 tracking so the same broken link is never emailed twice within 6 months.
+- **PHP 8.5 Requirement**: Updated `Requires PHP` to `8.5` across plugin header and `SLG_Updater` metadata.
+
 ## [1.1.5] - 2026-12-17
 ### Added
 - **Source Context Across All Link Views**: Added `SLG_Database::get_link_source_context()` and the `Location / Fix` column in Overview and Detected Links (all statuses: `healthy`, `waf_protected`, `pending_recheck`, `confirmed_broken`, `unverified`, `ignored`) displaying post type, title, anchor text, public permalink (`View public`), and direct editor URL (`Edit in editor`). Detected Links search now also matches post titles.

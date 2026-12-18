@@ -5,7 +5,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class SLG_Database {
 
-	public const DB_VERSION = '1.1.5';
+	public const DB_VERSION = '1.1.6';
 
 	public static function links_table(): string {
 		global $wpdb;
@@ -71,9 +71,11 @@ final class SLG_Database {
 			status_code_filter smallint(5) unsigned DEFAULT NULL,
 			reason varchar(255) NOT NULL DEFAULT '',
 			enabled tinyint(1) NOT NULL DEFAULT 1,
+			expires_at datetime DEFAULT NULL,
 			created_at datetime NOT NULL,
 			PRIMARY KEY  (id),
-			KEY enabled_type_idx (enabled, rule_type)
+			KEY enabled_type_idx (enabled, rule_type),
+			KEY expires_idx (expires_at)
 		) {$charset};";
 
 		$sql_logs = "CREATE TABLE {$logs} (
@@ -95,7 +97,7 @@ final class SLG_Database {
 		// Mark never-checked rows as 'unverified' instead of 'healthy' so dashboard metrics stay truthful.
 		$wpdb->query( "UPDATE {$links} SET status = 'unverified' WHERE last_checked_at IS NULL AND status = 'healthy'" );
 
-		// Self-heal links falsely flagged by prior versions (header callback regression, HTTP/2 resets, Chrome-TLS WAF EOF/502, 6s IPv6 timeouts, or Vercel 429).
+		// Self-heal links falsely flagged by prior versions (header callback regression, HTTP/2 resets, Chrome-TLS WAF EOF/502, 6s/10s timeouts, or Vercel 429).
 		$wpdb->query(
 			"UPDATE {$links}
 			 SET status = 'unverified',
@@ -108,9 +110,17 @@ final class SLG_Database {
 			    OR last_error LIKE '%cURL error 92%'
 			    OR last_error LIKE '%unexpected eof%'
 			    OR last_error LIKE '%6002 milliseconds%'
+			    OR last_error LIKE '%10002 milliseconds%'
 			    OR last_error = 'HTTP 429'
 			    OR last_error = 'HTTP 502'"
 		);
+
+		// Enforce minimum 6-month (4320 hours) email deduplication window on existing installs.
+		$saved_settings = get_option( SLG_OPTION_KEY, array() );
+		if ( is_array( $saved_settings ) && (int) ( $saved_settings['email_cooldown_hours'] ?? 0 ) < 4320 ) {
+			$saved_settings['email_cooldown_hours'] = 4320;
+			update_option( SLG_OPTION_KEY, $saved_settings, false );
+		}
 
 		// Reset any stuck running state on upgrade so the admin UI starts cleanly.
 		$state = get_option( SLG_STATE_KEY, array() );

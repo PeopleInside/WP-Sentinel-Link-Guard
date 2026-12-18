@@ -4,8 +4,8 @@ Donate link: https://github.com/PeopleInside/WP-Sentinel-Link-Guard
 Tags: broken links, link checker, seo, security, wp-cron, github-updater
 Requires at least: 7.2
 Tested up to: 7.2
-Requires PHP: 8.0
-Stable tag: 1.1.5
+Requires PHP: 8.5
+Stable tag: 1.1.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -41,6 +41,14 @@ Many servers and CDNs return `403`/`405` to `HEAD` requests, block bot User-Agen
 No. Each scan pass operates inside an 18-second PHP execution budget and seamlessly resumes via `slg_continue_scan_hook` (WP-Cron) or live REST polling until 100% of indexed links are verified.
 
 == Changelog ==
+
+= 1.1.6 =
+* **Automatic Removed/Replaced Link Pruning**: Hooks `save_post`, `before_delete_post`, `wp_trash_post`, `transition_post_status`, and `wp_update_nav_menu_item` to re-index and prune old links immediately when posts are edited, replaced, unpublished, or deleted—plus orphan pruning in full scans and before rechecks.
+* **Eliminated False `10002ms` Timeouts on Working Sites**: Upgraded HTTP/cURL probing with a direct IPv4 Chrome-browser probe (`probe_direct_browser_curl`) and automatic/manual **Browser Reachability Verification** (`POST /sentinel-link-guard/v1/browser-verify`) so sites blocking server IPs while opening normally in browsers move to `waf_protected` (`Browser (IP block)`) without false alarms, while true dead DNS (`cURL error 6`) or HTTP `4xx/5xx` errors are still caught.
+* **Strict 6-Month Email Cooldown (`4320h` Minimum)**: Ensures the same broken link (URL + post) is never emailed twice within at least 6 months (`slg_email_history` persistent tracking + automatic migration of legacy cooldown settings).
+* **Adaptive Dark/Light HTML Emails & Test Email Button**: Upgraded email reports with neutral styling and `prefers-color-scheme: dark` support, plus a **Send test email** button in Settings (`POST /sentinel-link-guard/v1/test-email`) delivering a safe simulation email with working example links.
+* **Customizable Per-Link Timed Ignore**: Added **Ignore...** controls on every link row (`24h`, `7d`, `30d`, `90d`, `6 months`, `Forever`, or custom hours/days/months) and optional expiration duration in Exceptions (`expires_at`).
+* **PHP 8.5 Requirement**: Raised `Requires PHP` header and updater metadata to `8.5`.
 
 = 1.1.5 =
 * **Exact Source Location, Public Link & Direct Editor Link**: Added `Dove si trova / Correggi` (`Location / Fix`) columns across Overview and Detected Links (for all link statuses: healthy, WAF protected, pending recheck, confirmed broken, unverified, ignored) showing the post/page/menu title, anchor text, public permalink (`View public`), and direct WordPress editor link (`Edit in editor`), plus search filtering by article title.
@@ -92,6 +100,9 @@ No. Each scan pass operates inside an 18-second PHP execution budget and seamles
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.1.6 =
+Requires PHP 8.5+. Automatically prunes removed/replaced links when posts are saved or rechecked, eliminates false 10002ms IP-block timeouts via Browser Verification, enforces a strict 6-month (4320h) minimum email cooldown per broken link, and adds customizable timed Ignore buttons per link.
 
 = 1.1.5 =
 Adds exact source location (article/page/menu), public link, and direct WordPress editor link across all link tabs and HTML email reports, and introduces a dedicated Verify Unverified Links button (removing the misplaced pending recheck button from the Unverified tab).

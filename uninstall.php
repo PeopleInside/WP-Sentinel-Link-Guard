@@ -15,6 +15,7 @@ wp_clear_scheduled_hook( 'slg_daily_maintenance_hook' );
 
 delete_option( 'slg_settings' );
 delete_option( 'slg_runtime_state' );
+delete_option( 'slg_email_history' );
 delete_option( 'slg_db_version' );
 delete_transient( 'slg_scan_mutex' );
 delete_transient( 'slg_stop_flag' );

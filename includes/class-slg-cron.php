@@ -219,12 +219,13 @@ final class SLG_Cron {
 		return array_merge(
 			$summary,
 			array(
-				'counts'         => $counts,
-				'last_label'     => $last_label,
-				'next_label'     => $next_label,
-				'progress_title' => $progress_title,
-				'subtitle'       => $subtitle,
-				'progress_text'  => sprintf(
+				'counts'                    => $counts,
+				'last_label'                => $last_label,
+				'next_label'                => $next_label,
+				'progress_title'            => $progress_title,
+				'subtitle'                  => $subtitle,
+				'browser_verify_candidates' => $is_running ? array() : SLG_Scanner::get_browser_verify_candidates(),
+				'progress_text'             => sprintf(
 					'%d / %d (%d%%)',
 					$summary['scan_processed_links'],
 					$summary['scan_total_links'],
