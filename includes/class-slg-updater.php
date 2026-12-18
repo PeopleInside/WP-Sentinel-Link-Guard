@@ -111,7 +111,7 @@ final class SLG_Updater {
 		$item->package      = $release['download_url'];
 		$item->tested       = '7.2';
 		$item->requires     = '7.2';
-		$item->requires_php = '8.0';
+		$item->requires_php = '8.5';
 
 		if ( version_compare( $release['version'], SLG_VERSION, '>' ) ) {
 			$transient->response[ $plugin_basename ] = $item;
@@ -143,7 +143,7 @@ final class SLG_Updater {
 		$info->homepage      = 'https://github.com/' . SLG_GITHUB_REPO;
 		$info->requires      = '7.2';
 		$info->tested        = '7.2';
-		$info->requires_php  = '8.0';
+		$info->requires_php  = '8.5';
 		$info->last_updated  = $release['published_at'];
 		$info->download_link = $release['download_url'];
 		$info->sections      = array(

@@ -191,6 +191,9 @@ document.addEventListener('DOMContentLoaded', () => {
           try {
             const chunkRes = await runChunk(false);
             if (chunkRes && chunkRes.scan_status === 'idle') {
+              if (!chunkRes.stopped && Array.isArray(chunkRes.browser_verify_candidates) && chunkRes.browser_verify_candidates.length > 0) {
+                await runBrowserVerification(chunkRes.browser_verify_candidates);
+              }
               window.location.reload();
               return;
             }
@@ -202,6 +205,9 @@ document.addEventListener('DOMContentLoaded', () => {
         pollTimer = window.setTimeout(pollStatusLoop, 2500);
       } else if (pollTimer !== null) {
         pollTimer = null;
+        if (status && Array.isArray(status.browser_verify_candidates) && status.browser_verify_candidates.length > 0) {
+          await runBrowserVerification(status.browser_verify_candidates);
+        }
         window.location.reload();
       }
     } catch (err) {
@@ -275,16 +281,23 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         let startNew = true;
         let safetyCounter = 0;
+        let lastRes = null;
 
         while (safetyCounter < 250 && !stopRequested) {
           safetyCounter += 1;
           const res = await runChunk(startNew);
+          lastRes = res;
           startNew = false;
 
           if (res && !res.stopped && (res.status === 'in_progress' || res.scan_status === 'running')) {
             continue;
           }
           break;
+        }
+
+        if (lastRes && !lastRes.stopped && Array.isArray(lastRes.browser_verify_candidates) && lastRes.browser_verify_candidates.length > 0) {
+          btn.textContent = browserCheckingLabel;
+          await runBrowserVerification(lastRes.browser_verify_candidates);
         }
 
         window.location.reload();
@@ -295,6 +308,71 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
   });
+
+  const ignoringLabel = l10n.ignoringText || 'Saving...';
+  const browserCheckingLabel = l10n.browserCheckingText || 'Checking from browser...';
+
+  async function probeUrlFromBrowser(rawUrl) {
+    let targetUrl = rawUrl;
+    if (window.location.protocol === 'https:' && /^http:\/\//i.test(targetUrl)) {
+      targetUrl = 'https://' + targetUrl.slice(7);
+    }
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 6000) : null;
+    try {
+      await fetch(targetUrl, {
+        method: 'GET',
+        mode: 'no-cors',
+        cache: 'no-store',
+        redirect: 'follow',
+        credentials: 'omit',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      return true;
+    } catch (err) {
+      return false;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  }
+
+  async function runBrowserVerification(candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return false;
+    }
+    const results = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const item = candidates[i];
+      if (!item || !item.id || !item.url) continue;
+      const reachable = await probeUrlFromBrowser(item.url);
+      results.push({ id: item.id, reachable });
+    }
+    if (results.length === 0) return false;
+
+    let verifyRes = null;
+    if (window.wp && window.wp.apiFetch) {
+      verifyRes = await window.wp.apiFetch({
+        path: '/sentinel-link-guard/v1/browser-verify',
+        method: 'POST',
+        data: { results },
+      });
+    } else if (l10n.restBrowserUrl) {
+      const resp = await window.fetch(l10n.restBrowserUrl, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-WP-Nonce': l10n.restNonce || '',
+        },
+        body: JSON.stringify({ results }),
+      });
+      verifyRes = await resp.json().catch(() => null);
+    }
+    if (verifyRes) {
+      applyLiveStatus(verifyRes);
+    }
+    return Number((verifyRes && verifyRes.resolved) || 0) > 0;
+  }
 
   async function runTargetedCursorQueue(btn, endpointPath, activeLabel) {
     if (btn.disabled || activeChunkLoop || !window.wp || !window.wp.apiFetch) return;
@@ -313,6 +391,7 @@ document.addEventListener('DOMContentLoaded', () => {
       let afterId = 0;
       let startNew = true;
       let safety = 0;
+      let lastRes = null;
 
       while (safety < 150 && !stopRequested) {
         safety += 1;
@@ -321,6 +400,7 @@ document.addEventListener('DOMContentLoaded', () => {
           method: 'POST',
           data: { after_id: afterId, start_new: startNew },
         });
+        lastRes = res;
         startNew = false;
         applyLiveStatus(res);
 
@@ -329,6 +409,11 @@ document.addEventListener('DOMContentLoaded', () => {
           continue;
         }
         break;
+      }
+
+      if (lastRes && !lastRes.stopped && Array.isArray(lastRes.browser_verify_candidates) && lastRes.browser_verify_candidates.length > 0) {
+        btn.textContent = browserCheckingLabel;
+        await runBrowserVerification(lastRes.browser_verify_candidates);
       }
 
       activeChunkLoop = false;
@@ -346,5 +431,188 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.querySelectorAll('.slg-verify-unverified').forEach((btn) => {
     btn.addEventListener('click', () => runTargetedCursorQueue(btn, '/sentinel-link-guard/v1/verify-unverified', verifyingLabel));
+  });
+
+  document.querySelectorAll('.slg-browser-verify-now').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled || activeChunkLoop || !window.wp || !window.wp.apiFetch) return;
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = browserCheckingLabel;
+      try {
+        const status = await window.wp.apiFetch({ path: '/sentinel-link-guard/v1/status', method: 'GET' });
+        await runBrowserVerification((status && status.browser_verify_candidates) || []);
+        window.setTimeout(() => window.location.reload(), 350);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  });
+
+  document.querySelectorAll('.slg-open-ignore').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const linkId = btn.getAttribute('data-link-id');
+      if (!linkId) return;
+      const panel = btn.closest('td')?.querySelector('[data-ignore-panel="' + linkId + '"]');
+      if (!panel) return;
+      panel.style.display = panel.style.display === 'none' ? 'flex' : 'none';
+    });
+  });
+
+  document.querySelectorAll('.slg-ignore-preset').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const customWrap = sel.closest('.slg-ignore-panel')?.querySelector('.slg-ignore-custom-wrap');
+      if (!customWrap) return;
+      customWrap.style.display = sel.value === 'custom' ? 'inline-flex' : 'none';
+    });
+  });
+
+  document.querySelectorAll('.slg-ignore-cancel').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const panel = btn.closest('.slg-ignore-panel');
+      if (panel) panel.style.display = 'none';
+    });
+  });
+
+  document.querySelectorAll('.slg-ignore-confirm').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!window.wp || !window.wp.apiFetch || btn.disabled) return;
+      const panel = btn.closest('.slg-ignore-panel');
+      const linkId = Number(btn.getAttribute('data-link-id') || 0);
+      if (!panel || linkId <= 0) return;
+
+      const preset = panel.querySelector('.slg-ignore-preset');
+      let durationHours = 168;
+      if (preset && preset.value === 'custom') {
+        const valEl = panel.querySelector('.slg-ignore-custom-val');
+        const unitEl = panel.querySelector('.slg-ignore-custom-unit');
+        const num = Math.max(1, Number((valEl && valEl.value) || 1));
+        const unit = Math.max(1, Number((unitEl && unitEl.value) || 24));
+        durationHours = num * unit;
+      } else if (preset) {
+        durationHours = Math.max(0, Number(preset.value));
+      }
+
+      btn.disabled = true;
+      btn.textContent = ignoringLabel;
+      try {
+        const res = await window.wp.apiFetch({
+          path: '/sentinel-link-guard/v1/ignore-link',
+          method: 'POST',
+          data: { link_id: linkId, duration_hours: durationHours },
+        });
+        applyLiveStatus(res);
+        window.setTimeout(() => window.location.reload(), 300);
+      } catch (err) {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  async function sendTestEmailRequest(recipients, btn) {
+    if (window.wp && window.wp.apiFetch) {
+      try {
+        return await window.wp.apiFetch({
+          path: '/sentinel-link-guard/v1/test-email',
+          method: 'POST',
+          data: { recipients },
+        });
+      } catch (restErr) {
+        if (!l10n.ajaxUrl) {
+          throw restErr;
+        }
+      }
+    } else if (l10n.restTestUrl) {
+      const restNonce = (btn && btn.getAttribute('data-nonce')) || l10n.restNonce || '';
+      try {
+        const resp = await window.fetch(l10n.restTestUrl, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-WP-Nonce': restNonce,
+          },
+          body: JSON.stringify({ recipients }),
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          return json;
+        }
+        if (!l10n.ajaxUrl) {
+          throw new Error((json && json.message) || l10n.testEmailErrorText || 'Error');
+        }
+      } catch (fetchRestErr) {
+        if (!l10n.ajaxUrl) {
+          throw fetchRestErr;
+        }
+      }
+    }
+
+    const ajaxUrl = l10n.ajaxUrl || window.ajaxurl || '/wp-admin/admin-ajax.php';
+    const ajaxNonce = (btn && btn.getAttribute('data-ajax-nonce')) || l10n.ajaxNonce || '';
+    const body = new window.URLSearchParams();
+    body.set('action', 'slg_send_test_email');
+    body.set('nonce', ajaxNonce);
+    body.set('recipients', recipients);
+
+    const ajaxResp = await window.fetch(ajaxUrl, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      },
+      body: body.toString(),
+    });
+    const ajaxJson = await ajaxResp.json().catch(() => null);
+    if (!ajaxResp.ok || !ajaxJson || !ajaxJson.success) {
+      const msg = (ajaxJson && ajaxJson.data && ajaxJson.data.message)
+        || (ajaxJson && ajaxJson.message)
+        || (l10n.testEmailErrorText || 'Error while sending test email.');
+      throw new Error(msg);
+    }
+    return ajaxJson.data || { sent: true, message: 'OK' };
+  }
+
+  document.addEventListener('click', async (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const btn = target.closest('.slg-send-test-email');
+    if (!btn || btn.disabled) return;
+    event.preventDefault();
+
+    const input = document.querySelector('input[name="slg_settings[email_recipients]"]');
+    const statusEl = (btn.closest('td') && btn.closest('td').querySelector('.slg-test-email-status'))
+      || document.querySelector('.slg-test-email-status');
+    const sendingTestLabel = l10n.sendingTestText || 'Sending test email...';
+    const testIdleLabel = l10n.testEmailIdleText || 'Send test email';
+    const testErrorLabel = l10n.testEmailErrorText || 'Error while sending test email.';
+
+    btn.disabled = true;
+    btn.textContent = sendingTestLabel;
+    if (statusEl) {
+      statusEl.textContent = sendingTestLabel;
+      statusEl.style.color = 'var(--slg-muted)';
+    }
+
+    try {
+      const res = await sendTestEmailRequest(input ? input.value : '', btn);
+      const okMsg = (res && res.message) ? res.message : 'OK';
+      if (statusEl) {
+        statusEl.textContent = okMsg;
+        statusEl.style.color = 'var(--slg-ok)';
+      }
+      showNoticeBanner(okMsg);
+    } catch (err) {
+      const errMsg = (err && err.message) ? err.message : testErrorLabel;
+      if (statusEl) {
+        statusEl.textContent = errMsg;
+        statusEl.style.color = 'var(--slg-danger)';
+      }
+      showNoticeBanner(errMsg);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = testIdleLabel;
+    }
   });
 });

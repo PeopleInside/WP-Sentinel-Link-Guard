@@ -10,7 +10,27 @@ final class SLG_Admin {
 		add_action( 'admin_init', array( self::class, 'register_settings' ) );
 		add_action( 'admin_init', array( self::class, 'handle_post_actions' ) );
 		add_action( 'admin_enqueue_scripts', array( self::class, 'enqueue_assets' ) );
+		add_action( 'wp_ajax_slg_send_test_email', array( self::class, 'ajax_send_test_email' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( SLG_PLUGIN_FILE ), array( self::class, 'add_plugin_action_links' ) );
+	}
+
+	public static function ajax_send_test_email(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error(
+				array( 'message' => SLG_I18n::t( 'Permessi insufficienti.', 'Insufficient permissions.' ) ),
+				403
+			);
+		}
+		check_ajax_referer( 'slg_test_email', 'nonce' );
+
+		$recipients = sanitize_text_field( wp_unslash( (string) ( $_POST['recipients'] ?? '' ) ) );
+		$res        = SLG_Mailer::send_test_email( '' !== trim( $recipients ) ? $recipients : null );
+		if ( is_wp_error( $res ) ) {
+			$err_data = $res->get_error_data();
+			$status   = is_array( $err_data ) && ! empty( $err_data['status'] ) ? (int) $err_data['status'] : 500;
+			wp_send_json_error( array( 'message' => $res->get_error_message() ), $status );
+		}
+		wp_send_json_success( $res );
 	}
 
 	public static function add_plugin_action_links( array $links ): array {
@@ -56,13 +76,15 @@ final class SLG_Admin {
 		check_admin_referer( 'slg_admin_action_' . $action );
 
 		if ( 'add_exception' === $action ) {
-			$type   = sanitize_key( (string) ( $_POST['rule_type'] ?? 'domain' ) );
-			$value  = sanitize_text_field( wp_unslash( (string) ( $_POST['rule_value'] ?? '' ) ) );
-			$reason = sanitize_text_field( wp_unslash( (string) ( $_POST['reason'] ?? '' ) ) );
-			$code   = isset( $_POST['status_code_filter'] ) && '' !== $_POST['status_code_filter']
+			$type       = sanitize_key( (string) ( $_POST['rule_type'] ?? 'domain' ) );
+			$value      = sanitize_text_field( wp_unslash( (string) ( $_POST['rule_value'] ?? '' ) ) );
+			$reason     = sanitize_text_field( wp_unslash( (string) ( $_POST['reason'] ?? '' ) ) );
+			$code       = isset( $_POST['status_code_filter'] ) && '' !== $_POST['status_code_filter']
 				? (int) $_POST['status_code_filter']
 				: null;
-			SLG_Exceptions::add_rule( $type, $value, $code, $reason );
+			$days       = max( 0, min( 1825, (int) ( $_POST['expires_days'] ?? 0 ) ) );
+			$expires_at = $days > 0 ? gmdate( 'Y-m-d H:i:s', time() + ( $days * DAY_IN_SECONDS ) ) : null;
+			SLG_Exceptions::add_rule( $type, $value, $code, $reason, $expires_at );
 			wp_safe_redirect( admin_url( 'admin.php?page=sentinel-link-guard&tab=exceptions' ) );
 			exit;
 		}
@@ -113,8 +135,8 @@ final class SLG_Admin {
 			'batch_size'                => max( 10, min( 150, (int) ( $input['batch_size'] ?? 40 ) ) ),
 			'email_enabled'             => ! empty( $input['email_enabled'] ),
 			'email_recipients'          => sanitize_text_field( (string) ( $input['email_recipients'] ?? '' ) ),
-			'email_only_after_confirm'  => ! empty( $input['email_only_after_confirm'] ),
-			'email_cooldown_hours'      => max( 1, min( 168, (int) ( $input['email_cooldown_hours'] ?? 24 ) ) ),
+			'email_only_after_confirm'  => true,
+			'email_cooldown_hours'      => max( 4320, min( 8760, (int) ( $input['email_cooldown_hours'] ?? 4320 ) ) ),
 			'log_retention_days'        => max( 1, min( 90, (int) ( $input['log_retention_days'] ?? 14 ) ) ),
 			'log_max_entries'           => max( 50, min( 5000, (int) ( $input['log_max_entries'] ?? 500 ) ) ),
 			'auto_clean_logs'           => ! empty( $input['auto_clean_logs'] ),
@@ -132,24 +154,39 @@ final class SLG_Admin {
 		if ( 'index.php' !== $hook && 'toplevel_page_sentinel-link-guard' !== $hook ) {
 			return;
 		}
-		wp_enqueue_style( 'slg-admin-style', SLG_PLUGIN_URL . 'assets/css/admin-style.css', array(), SLG_VERSION );
-		wp_enqueue_script( 'slg-admin-app', SLG_PLUGIN_URL . 'assets/js/admin-app.js', array( 'wp-api-fetch' ), SLG_VERSION, true );
+		$css_mtime = @filemtime( SLG_PLUGIN_DIR . 'assets/css/admin-style.css' );
+		$js_mtime  = @filemtime( SLG_PLUGIN_DIR . 'assets/js/admin-app.js' );
+		$css_ver   = SLG_VERSION . '.' . ( false !== $css_mtime ? (string) $css_mtime : '0' );
+		$js_ver    = SLG_VERSION . '.' . ( false !== $js_mtime ? (string) $js_mtime : '0' );
+
+		wp_enqueue_style( 'slg-admin-style', SLG_PLUGIN_URL . 'assets/css/admin-style.css', array(), $css_ver );
+		wp_enqueue_script( 'slg-admin-app', SLG_PLUGIN_URL . 'assets/js/admin-app.js', array( 'wp-api-fetch' ), $js_ver, true );
 		wp_localize_script(
 			'slg-admin-app',
 			'slgAdminL10n',
 			array(
-				'scanningText'       => SLG_I18n::t( 'Scansione in corso...', 'Scanning...' ),
-				'recheckingText'     => SLG_I18n::t( 'Ricontrollo in corso...', 'Rechecking...' ),
-				'verifyingText'      => SLG_I18n::t( 'Verifica in corso...', 'Checking...' ),
-				'stoppingText'       => SLG_I18n::t( 'Arresto in corso...', 'Stopping...' ),
-				'stopText'           => SLG_I18n::t( 'Ferma scansione', 'Stop scan' ),
-				'stopShortText'      => SLG_I18n::t( 'Ferma', 'Stop' ),
-				'idleButtonText'     => SLG_I18n::t( 'Avvia scansione completa', 'Run full scan' ),
-				'recheckIdleText'    => SLG_I18n::t( 'Ricontrolla link in sospeso', 'Recheck pending links' ),
-				'verifyIdleText'     => SLG_I18n::t( 'Verifica link da verificare', 'Verify unverified links' ),
-				'progressFmt'        => SLG_I18n::t( 'Scansione: %processed% / %total% (%percent%%)', 'Scanning: %processed% / %total% (%percent%%)' ),
-				'recheckBtnFmt'      => SLG_I18n::t( 'Ricontrollo: %processed% / %total% (%percent%%)', 'Rechecking: %processed% / %total% (%percent%%)' ),
-				'verifyBtnFmt'       => SLG_I18n::t( 'Verifica: %processed% / %total% (%percent%%)', 'Checking: %processed% / %total% (%percent%%)' ),
+				'scanningText'        => SLG_I18n::t( 'Scansione in corso...', 'Scanning...' ),
+				'recheckingText'      => SLG_I18n::t( 'Ricontrollo in corso...', 'Rechecking...' ),
+				'verifyingText'       => SLG_I18n::t( 'Verifica in corso...', 'Checking...' ),
+				'stoppingText'        => SLG_I18n::t( 'Arresto in corso...', 'Stopping...' ),
+				'stopText'            => SLG_I18n::t( 'Ferma scansione', 'Stop scan' ),
+				'stopShortText'       => SLG_I18n::t( 'Ferma', 'Stop' ),
+				'idleButtonText'      => SLG_I18n::t( 'Avvia scansione completa', 'Run full scan' ),
+				'recheckIdleText'     => SLG_I18n::t( 'Ricontrolla link in sospeso', 'Recheck pending links' ),
+				'verifyIdleText'      => SLG_I18n::t( 'Verifica link da verificare', 'Verify unverified links' ),
+				'browserCheckingText' => SLG_I18n::t( 'Verifica dal browser...', 'Checking from browser...' ),
+				'ignoringText'        => SLG_I18n::t( 'Salvataggio...', 'Saving...' ),
+				'sendingTestText'     => SLG_I18n::t( 'Invio email di test...', 'Sending test email...' ),
+				'testEmailIdleText'   => SLG_I18n::t( 'Invia email di test', 'Send test email' ),
+				'testEmailErrorText'  => SLG_I18n::t( 'Errore durante l’invio dell’email di test.', 'Error while sending test email.' ),
+				'restTestUrl'         => esc_url_raw( rest_url( 'sentinel-link-guard/v1/test-email' ) ),
+				'restBrowserUrl'      => esc_url_raw( rest_url( 'sentinel-link-guard/v1/browser-verify' ) ),
+				'restNonce'           => wp_create_nonce( 'wp_rest' ),
+				'ajaxUrl'             => esc_url_raw( admin_url( 'admin-ajax.php' ) ),
+				'ajaxNonce'           => wp_create_nonce( 'slg_test_email' ),
+				'progressFmt'         => SLG_I18n::t( 'Scansione: %processed% / %total% (%percent%%)', 'Scanning: %processed% / %total% (%percent%%)' ),
+				'recheckBtnFmt'       => SLG_I18n::t( 'Ricontrollo: %processed% / %total% (%percent%%)', 'Rechecking: %processed% / %total% (%percent%%)' ),
+				'verifyBtnFmt'        => SLG_I18n::t( 'Verifica: %processed% / %total% (%percent%%)', 'Checking: %processed% / %total% (%percent%%)' ),
 			)
 		);
 	}
@@ -345,7 +382,15 @@ final class SLG_Admin {
 								<?php if ( '' !== $ctx['edit_url'] ) : ?>
 									<a href="<?php echo esc_url( $ctx['edit_url'] ); ?>"><?php echo esc_html( SLG_I18n::t( 'Modifica nell’editor', 'Edit in editor' ) ); ?></a>
 								<?php endif; ?>
+								<?php if ( 'ignored' !== (string) $row['status'] ) : ?>
+									<button type="button" class="button-link slg-open-ignore" data-link-id="<?php echo esc_attr( (string) $row['id'] ); ?>">
+										<?php echo esc_html( SLG_I18n::t( 'Ignora a tempo', 'Timed ignore' ) ); ?>
+									</button>
+								<?php endif; ?>
 							</div>
+							<?php if ( 'ignored' !== (string) $row['status'] ) : ?>
+								<?php self::render_inline_ignore_panel( (int) $row['id'] ); ?>
+							<?php endif; ?>
 						</td>
 						<td><?php echo esc_html( (string) $row['status'] ); ?></td>
 						<td>
@@ -522,6 +567,7 @@ final class SLG_Admin {
 		<?php
 		$show_verify_unverified = ( 'unverified' === $status_filter && (int) $counts['unverified'] > 0 );
 		$show_recheck_pending   = ( in_array( $status_filter, array( 'all', 'pending_recheck', 'confirmed_broken' ), true ) && $pending > 0 );
+		$browser_candidates     = $live['browser_verify_candidates'] ?? array();
 		?>
 		<div style="margin-bottom: 12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
 			<div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -536,6 +582,11 @@ final class SLG_Admin {
 					<button type="button" class="button slg-recheck-pending" data-nonce="<?php echo esc_attr( wp_create_nonce( 'wp_rest' ) ); ?>" <?php disabled( $is_running ); ?>>
 						<?php echo esc_html( sprintf( SLG_I18n::t( 'Ricontrolla i %d link in sospeso ora', 'Recheck %d pending links now' ), $pending ) ); ?>
 					</button>
+					<?php if ( ! empty( $browser_candidates ) ) : ?>
+						<button type="button" class="button slg-browser-verify-now" <?php disabled( $is_running ); ?>>
+							<?php echo esc_html( sprintf( SLG_I18n::t( 'Verifica %d timeout dal browser', 'Verify %d timeouts from browser' ), count( $browser_candidates ) ) ); ?>
+						</button>
+					<?php endif; ?>
 					<button type="button" class="button slg-stop-scan" data-nonce="<?php echo esc_attr( wp_create_nonce( 'wp_rest' ) ); ?>" style="<?php echo $is_running ? '' : 'display:none;'; ?>">
 						<?php echo esc_html( SLG_I18n::t( 'Ferma scansione', 'Stop scan' ) ); ?>
 					</button>
@@ -588,7 +639,15 @@ final class SLG_Admin {
 							<?php if ( '' !== $ctx['edit_url'] ) : ?>
 								<a href="<?php echo esc_url( $ctx['edit_url'] ); ?>"><?php echo esc_html( SLG_I18n::t( 'Modifica nell’editor', 'Edit in editor' ) ); ?></a>
 							<?php endif; ?>
+							<?php if ( 'ignored' !== (string) $r['status'] ) : ?>
+								<button type="button" class="button-link slg-open-ignore" data-link-id="<?php echo esc_attr( (string) $r['id'] ); ?>">
+									<?php echo esc_html( SLG_I18n::t( 'Ignora a tempo', 'Timed ignore' ) ); ?>
+								</button>
+							<?php endif; ?>
 						</div>
+						<?php if ( 'ignored' !== (string) $r['status'] ) : ?>
+							<?php self::render_inline_ignore_panel( (int) $r['id'] ); ?>
+						<?php endif; ?>
 					</td>
 					<td><?php echo esc_html( (string) $r['status'] ); ?></td>
 					<td>
@@ -636,6 +695,10 @@ final class SLG_Admin {
 					<th scope="row"><?php echo esc_html( SLG_I18n::t( 'Motivazione', 'Reason' ) ); ?></th>
 					<td><input type="text" class="regular-text" name="reason" /></td>
 				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html( SLG_I18n::t( 'Durata (giorni, 0 = permanente)', 'Duration (days, 0 = permanent)' ) ); ?></th>
+					<td><input type="number" min="0" max="1825" name="expires_days" value="0" style="width:110px;" /></td>
+				</tr>
 			</table>
 			<?php submit_button( SLG_I18n::t( 'Aggiungi eccezione', 'Add exception' ) ); ?>
 		</form>
@@ -646,16 +709,25 @@ final class SLG_Admin {
 					<th><?php echo esc_html( SLG_I18n::t( 'Tipo', 'Type' ) ); ?></th>
 					<th><?php echo esc_html( SLG_I18n::t( 'Valore', 'Value' ) ); ?></th>
 					<th>HTTP</th>
+					<th><?php echo esc_html( SLG_I18n::t( 'Scadenza', 'Expires' ) ); ?></th>
 					<th><?php echo esc_html( SLG_I18n::t( 'Stato', 'Status' ) ); ?></th>
 					<th><?php echo esc_html( SLG_I18n::t( 'Azioni', 'Actions' ) ); ?></th>
 				</tr>
 			</thead>
 			<tbody>
-			<?php foreach ( $rules as $rule ) : ?>
+			<?php
+			$exp_fmt = SLG_I18n::is_italian() ? 'd/m/Y H:i' : 'Y-m-d H:i';
+			foreach ( $rules as $rule ) :
+				$exp_raw = (string) ( $rule['expires_at'] ?? '' );
+				$exp_lbl = '' === $exp_raw
+					? SLG_I18n::t( 'Permanente', 'Permanent' )
+					: wp_date( $exp_fmt, strtotime( $exp_raw . ' UTC' ) ?: time() );
+				?>
 				<tr>
 					<td><?php echo esc_html( (string) $rule['rule_type'] ); ?></td>
 					<td><code><?php echo esc_html( (string) $rule['rule_value'] ); ?></code></td>
 					<td><?php echo esc_html( null !== $rule['status_code_filter'] ? (string) $rule['status_code_filter'] : '—' ); ?></td>
+					<td><?php echo esc_html( $exp_lbl ); ?></td>
 					<td><?php echo esc_html( ! empty( $rule['enabled'] ) ? SLG_I18n::t( 'Attiva', 'Enabled' ) : SLG_I18n::t( 'Disattivata', 'Disabled' ) ); ?></td>
 					<td style="display:flex; gap:8px;">
 						<form method="post">
@@ -675,6 +747,36 @@ final class SLG_Admin {
 			<?php endforeach; ?>
 			</tbody>
 		</table>
+		<?php
+	}
+
+	private static function render_inline_ignore_panel( int $link_id ): void {
+		?>
+		<div class="slg-ignore-panel" data-ignore-panel="<?php echo esc_attr( (string) $link_id ); ?>" style="display:none;">
+			<select class="slg-ignore-preset">
+				<option value="24"><?php echo esc_html( SLG_I18n::t( '24 ore', '24 hours' ) ); ?></option>
+				<option value="168" selected><?php echo esc_html( SLG_I18n::t( '7 giorni', '7 days' ) ); ?></option>
+				<option value="720"><?php echo esc_html( SLG_I18n::t( '30 giorni', '30 days' ) ); ?></option>
+				<option value="2160"><?php echo esc_html( SLG_I18n::t( '90 giorni', '90 days' ) ); ?></option>
+				<option value="4320"><?php echo esc_html( SLG_I18n::t( '6 mesi (180 giorni)', '6 months (180 days)' ) ); ?></option>
+				<option value="0"><?php echo esc_html( SLG_I18n::t( 'Per sempre', 'Forever' ) ); ?></option>
+				<option value="custom"><?php echo esc_html( SLG_I18n::t( 'Personalizzato...', 'Custom...' ) ); ?></option>
+			</select>
+			<span class="slg-ignore-custom-wrap" style="display:none;">
+				<input type="number" class="slg-ignore-custom-val" min="1" max="1825" value="14" style="width:64px;" />
+				<select class="slg-ignore-custom-unit">
+					<option value="1"><?php echo esc_html( SLG_I18n::t( 'ore', 'hours' ) ); ?></option>
+					<option value="24" selected><?php echo esc_html( SLG_I18n::t( 'giorni', 'days' ) ); ?></option>
+					<option value="720"><?php echo esc_html( SLG_I18n::t( 'mesi', 'months' ) ); ?></option>
+				</select>
+			</span>
+			<button type="button" class="button button-small button-primary slg-ignore-confirm" data-link-id="<?php echo esc_attr( (string) $link_id ); ?>">
+				<?php echo esc_html( SLG_I18n::t( 'Ignora', 'Ignore' ) ); ?>
+			</button>
+			<button type="button" class="button button-small slg-ignore-cancel">
+				<?php echo esc_html( SLG_I18n::t( 'Annulla', 'Cancel' ) ); ?>
+			</button>
+		</div>
 		<?php
 	}
 
@@ -819,7 +921,21 @@ final class SLG_Admin {
 							<input type="checkbox" name="slg_settings[email_enabled]" value="1" <?php checked( $settings['email_enabled'] ); ?> />
 							<?php echo esc_html( SLG_I18n::t( 'Invia report via email per link confermati rotti', 'Send email report for confirmed broken links' ) ); ?>
 						</label>
-						<input type="text" class="regular-text" name="slg_settings[email_recipients]" value="<?php echo esc_attr( (string) $settings['email_recipients'] ); ?>" />
+						<input type="text" class="regular-text" name="slg_settings[email_recipients]" value="<?php echo esc_attr( '' !== trim( (string) $settings['email_recipients'] ) ? (string) $settings['email_recipients'] : (string) get_option( 'admin_email', '' ) ); ?>" />
+						<div style="margin-top: 10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+							<button type="button" class="button slg-send-test-email" data-nonce="<?php echo esc_attr( wp_create_nonce( 'wp_rest' ) ); ?>" data-ajax-nonce="<?php echo esc_attr( wp_create_nonce( 'slg_test_email' ) ); ?>">
+								<?php echo esc_html( SLG_I18n::t( 'Invia email di test', 'Send test email' ) ); ?>
+							</button>
+							<span class="slg-test-email-status" style="font-size:12px; color: var(--slg-muted);"></span>
+						</div>
+						<p class="description"><?php echo esc_html( SLG_I18n::t( 'Invia una simulazione HTML con sfondo neutro (compatibile dark mode) e link di esempio funzionanti agli indirizzi indicati sopra.', 'Sends a neutral-background (dark-mode compatible) HTML simulation with working example links to the addresses above.' ) ); ?></p>
+						<div style="margin-top: 10px;">
+							<label style="display:block; margin-bottom:4px; font-weight:500;">
+								<?php echo esc_html( SLG_I18n::t( 'Intervallo minimo prima di reinviare lo stesso link rotto (ore)', 'Minimum cooldown before re-emailing the same broken link (hours)' ) ); ?>
+							</label>
+							<input type="number" min="4320" max="8760" style="width:110px;" name="slg_settings[email_cooldown_hours]" value="<?php echo esc_attr( (string) max( 4320, (int) $settings['email_cooldown_hours'] ) ); ?>" />
+							<p class="description"><?php echo esc_html( SLG_I18n::t( 'Minimo obbligatorio: 4320 ore (6 mesi / 180 giorni). Lo stesso link rotto non verrà mai inviato due volte entro questo periodo.', 'Enforced minimum: 4320 hours (6 months / 180 days). The same broken link will never be emailed twice within this window.' ) ); ?></p>
+						</div>
 					</td>
 				</tr>
 				<tr>
