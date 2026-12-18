@@ -25,16 +25,11 @@ final class SLG_Mailer {
 		$cooldown_hours = max( 4320, (int) $settings['email_cooldown_hours'] ); // Minimum 6 months (180 days).
 		$cooldown       = $cooldown_hours * HOUR_IN_SECONDS;
 		$now_ts         = time();
-		$cutoff         = gmdate( 'Y-m-d H:i:s', $now_ts - $cooldown );
 
 		$confirmed = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT * FROM {$table}
-				WHERE status = 'confirmed_broken'
-				  AND (email_reported_at IS NULL OR email_reported_at < %s)
-				ORDER BY COALESCE(confirmed_at, last_checked_at) ASC, id ASC",
-				$cutoff
-			),
+			"SELECT * FROM {$table}
+			WHERE status = 'confirmed_broken'
+			ORDER BY COALESCE(confirmed_at, last_checked_at) ASC, id ASC",
 			ARRAY_A
 		);
 
@@ -62,10 +57,23 @@ final class SLG_Mailer {
 			}
 		}
 
-		$filtered = array();
+		$filtered            = array();
+		$previously_reported = array();
 		foreach ( $confirmed as $row ) {
 			$post_id = (int) ( $row['post_id'] ?? 0 );
 			if ( $post_id > 0 && 'publish' !== (string) get_post_status( $post_id ) ) {
+				continue;
+			}
+
+			$sig         = hash( 'sha256', (string) $row['url_hash'] . '|' . (string) $row['post_id'] );
+			$hist_ts     = (int) ( $history[ $sig ] ?? 0 );
+			$db_rep_raw  = (string) ( $row['email_reported_at'] ?? '' );
+			$db_rep_ts   = '' !== $db_rep_raw ? (int) ( strtotime( $db_rep_raw . ' UTC' ) ?: 0 ) : 0;
+			$last_rep_ts = max( $hist_ts, $db_rep_ts );
+
+			if ( $last_rep_ts >= ( $now_ts - $cooldown ) ) {
+				$row['_reported_ts'] = $last_rep_ts;
+				$previously_reported[] = $row;
 				continue;
 			}
 
@@ -77,16 +85,17 @@ final class SLG_Mailer {
 				}
 			}
 
-			$sig     = hash( 'sha256', (string) $row['url_hash'] . '|' . (string) $row['post_id'] );
-			$last_ts = (int) ( $history[ $sig ] ?? 0 );
-			if ( $last_ts >= ( $now_ts - $cooldown ) ) {
-				continue;
-			}
 			$filtered[] = $row;
 		}
 
+		// Previously reported links alone NEVER trigger a new email.
 		if ( empty( $filtered ) ) {
 			return false;
+		}
+
+		// Keep reminder list bounded so large backlogs never bloat email size.
+		if ( count( $previously_reported ) > 50 ) {
+			$previously_reported = array_slice( $previously_reported, 0, 50 );
 		}
 
 		$recipients = self::parse_recipients( (string) $settings['email_recipients'] );
@@ -105,15 +114,15 @@ final class SLG_Mailer {
 		$site_name = self::get_site_display_name();
 		$raw_subj  = sprintf(
 			SLG_I18n::t(
-				'[%s] Report Sentinel Link Guard: %d link rotti confermati',
-				'[%s] Sentinel Link Guard Report: %d confirmed broken links'
+				'[%s] Report Sentinel Link Guard: %d nuovi link rotti confermati',
+				'[%s] Sentinel Link Guard Report: %d new confirmed broken links'
 			),
 			$site_name,
 			count( $filtered )
 		);
 		$subject   = trim( (string) preg_replace( '/[\r\n]+/', ' ', $raw_subj ) );
 
-		$html_body = self::build_html_report( $site_name, $filtered, $settings, false );
+		$html_body = self::build_html_report( $site_name, $filtered, $settings, false, $previously_reported );
 		$headers   = array( 'Content-Type: text/html; charset=UTF-8' );
 		$delivery  = self::send_wp_mail_with_diagnostics( $recipients, $subject, $html_body, $headers );
 
@@ -143,12 +152,17 @@ final class SLG_Mailer {
 				'ALERT',
 				SLG_I18n::t( 'Report email inviato', 'Email report sent' ),
 				sprintf(
-					SLG_I18n::t(
-						'Notificati %d link confermati rotti a %d destinatari.',
-						'Notified %d confirmed broken links to %d recipients.'
-					),
+					! empty( $previously_reported )
+						? SLG_I18n::t(
+							'Notificati %d nuovi link confermati rotti (%d già segnalati elencati come promemoria) a %d destinatari.',
+							'Notified %d new confirmed broken links (%d previously reported listed as reminder) to %d recipients.'
+						)
+						: SLG_I18n::t(
+							'Notificati %d link confermati rotti a %d destinatari.',
+							'Notified %d confirmed broken links to %d recipients.'
+						),
 					count( $filtered ),
-					count( $recipients )
+					...( ! empty( $previously_reported ) ? array( count( $previously_reported ), count( $recipients ) ) : array( count( $recipients ) ) )
 				)
 			);
 		} else {
@@ -327,11 +341,13 @@ final class SLG_Mailer {
 		return array_values( array_unique( $valid ) );
 	}
 
-	private static function build_html_report( string $site_name, array $rows, array $settings, bool $is_test = false ): string {
+	private static function build_html_report( string $site_name, array $rows, array $settings, bool $is_test = false, array $previously_reported = array() ): string {
 		$admin_url      = admin_url( 'admin.php?page=sentinel-link-guard' );
 		$window_h       = max( 1, (int) $settings['confirmation_window_hours'] );
+		$window_label   = SLG_I18n::format_confirmation_window( $window_h );
 		$cooldown_days  = (int) round( max( 4320, (int) $settings['email_cooldown_hours'] ) / 24 );
 		$lang_attr      = SLG_I18n::is_italian() ? 'it' : 'en';
+		$date_fmt       = SLG_I18n::is_italian() ? 'd/m/Y' : 'Y-m-d';
 		$badge_label    = $is_test
 			? SLG_I18n::t( 'TEST · SIMULAZIONE', 'TEST · SIMULATION' )
 			: SLG_I18n::t( 'REPORT LINK ROTTI', 'BROKEN LINKS REPORT' );
@@ -360,6 +376,9 @@ final class SLG_Mailer {
 				.slg-mail-bad { color: #dc2626; }
 				.slg-mail-ok { color: #15803d; }
 				.slg-mail-btn { background-color: #27272a; color: #fafafa !important; }
+				.slg-mail-prev-box { background-color: #f4f4f5; border: 1px solid #e4e4e7; }
+				.slg-mail-prev-link { color: #52525b; }
+				.slg-mail-prev-badge { background-color: #e4e4e7; color: #3f3f46; }
 				@media (prefers-color-scheme: dark) {
 					.slg-mail-wrap { background-color: #121215 !important; color: #f4f4f5 !important; }
 					.slg-mail-card { background-color: #1c1c21 !important; border-color: #2e2e36 !important; color: #f4f4f5 !important; }
@@ -371,6 +390,9 @@ final class SLG_Mailer {
 					.slg-mail-bad { color: #f87171 !important; }
 					.slg-mail-ok { color: #4ade80 !important; }
 					.slg-mail-btn { background-color: #3f3f46 !important; color: #ffffff !important; }
+					.slg-mail-prev-box { background-color: #232329 !important; border-color: #32323b !important; }
+					.slg-mail-prev-link { color: #a1a1aa !important; }
+					.slg-mail-prev-badge { background-color: #32323b !important; color: #d4d4d8 !important; }
 				}
 			</style>
 		</head>
@@ -406,10 +428,10 @@ final class SLG_Mailer {
 								echo esc_html(
 									sprintf(
 										SLG_I18n::t(
-											'Tutti i link elencati hanno fallito più verifiche consecutive nell’arco di almeno %d ore (falsi positivi esclusi). Per evitare notifiche ripetute, ciascun link confermato non verrà rinviato prima di %d giorni.',
-											'All listed links failed multiple consecutive checks over at least %d hours (false positives excluded). To prevent repeated alerts, each confirmed link will not be emailed again for at least %d days.'
+											'Tutti i link elencati hanno fallito più verifiche consecutive nell’arco di almeno %s (falsi positivi esclusi). Per evitare notifiche ripetute, ciascun link confermato non verrà rinviato prima di %d giorni.',
+											'All listed links failed multiple consecutive checks over at least %s (false positives excluded). To prevent repeated alerts, each confirmed link will not be emailed again for at least %d days.'
 										),
-										$window_h,
+										$window_label,
 										$cooldown_days
 									)
 								);
@@ -495,6 +517,61 @@ final class SLG_Mailer {
 							<?php endforeach; ?>
 							</tbody>
 						</table>
+
+						<?php if ( ! $is_test && ! empty( $previously_reported ) ) : ?>
+							<div class="slg-mail-prev-box" style="margin-top: 22px; padding: 14px 16px; border-radius: 8px; background-color: #f4f4f5; border: 1px solid #e4e4e7;">
+								<div style="margin-bottom: 6px;">
+									<span class="slg-mail-prev-badge" style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.03em; background-color: #e4e4e7; color: #3f3f46;">
+										<?php echo esc_html( SLG_I18n::t( 'GIÀ SEGNALATI IN PRECEDENZA', 'PREVIOUSLY REPORTED' ) ); ?>
+									</span>
+								</div>
+								<p class="slg-mail-muted" style="margin: 0 0 10px; font-size: 12px; line-height: 1.5; color: #52525b;">
+									<?php
+									echo esc_html(
+										sprintf(
+											SLG_I18n::t(
+												'Questi %d link erano già stati notificati in una email precedente e vengono mostrati in grigio solo come promemoria: non generano nuove email da soli e non bloccano mai gli avvisi per i nuovi link rotti.',
+												'These %d links were already notified in an earlier email and are shown in gray strictly as a reminder: they never trigger new emails on their own and never block alerts for new broken links.'
+											),
+											count( $previously_reported )
+										)
+									);
+									?>
+								</p>
+								<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse: collapse; font-size: 12px;">
+									<tbody>
+									<?php foreach ( $previously_reported as $p_row ) : ?>
+										<?php
+										$p_ctx    = SLG_Database::get_link_source_context( $p_row );
+										$p_rep_ts = (int) ( $p_row['_reported_ts'] ?? 0 );
+										$p_status = ! empty( $p_row['last_error'] )
+											? (string) $p_row['last_error']
+											: ( null !== ( $p_row['http_code'] ?? null ) ? 'HTTP ' . (string) $p_row['http_code'] : 'ERR' );
+										?>
+										<tr style="vertical-align: top;">
+											<td class="slg-mail-td" style="padding: 8px 4px; border-bottom: 1px solid #e4e4e7; word-break: break-all;">
+												<a href="<?php echo esc_url( (string) $p_row['url'] ); ?>" class="slg-mail-prev-link" style="color: #52525b; text-decoration: underline;">
+													<?php echo esc_html( (string) $p_row['url'] ); ?>
+												</a>
+												<div class="slg-mail-muted" style="margin-top: 2px; font-size: 11px; color: #71717a;">
+													<?php echo esc_html( $p_ctx['title'] ); ?>
+													<?php if ( '' !== $p_ctx['edit_url'] ) : ?>
+														· <a href="<?php echo esc_url( $p_ctx['edit_url'] ); ?>" class="slg-mail-prev-link" style="color: #52525b; text-decoration: underline;"><?php echo esc_html( SLG_I18n::t( 'Modifica', 'Edit' ) ); ?></a>
+													<?php endif; ?>
+												</div>
+											</td>
+											<td class="slg-mail-td slg-mail-muted" style="padding: 8px 4px; border-bottom: 1px solid #e4e4e7; text-align: right; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #52525b;">
+												<div><?php echo esc_html( $p_status ); ?></div>
+												<?php if ( $p_rep_ts > 0 ) : ?>
+													<div style="margin-top: 2px;"><?php echo esc_html( sprintf( SLG_I18n::t( 'Segnalato il %s', 'Reported %s' ), wp_date( $date_fmt, $p_rep_ts ) ) ); ?></div>
+												<?php endif; ?>
+											</td>
+										</tr>
+									<?php endforeach; ?>
+									</tbody>
+								</table>
+							</div>
+						<?php endif; ?>
 
 						<div style="margin-top: 22px;">
 							<a href="<?php echo esc_url( $admin_url ); ?>" class="slg-mail-btn" style="display: inline-block; background-color: #27272a; color: #fafafa; text-decoration: none; padding: 10px 16px; border-radius: 7px; font-size: 13px; font-weight: 600;">

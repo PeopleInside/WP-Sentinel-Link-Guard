@@ -2,6 +2,25 @@
 
 All notable changes to **Sentinel Link Guard** will be documented in this file.
 
+## [1.1.7] - 2026-12-18
+### Added
+- **Preset & Custom Re-Confirmation Window**: Upgraded `confirmation_window_hours` in Settings with quick presets (`24h`, `48h`, `72h`, `7 days`, `14 days`, `30 days`) plus a `Custom...` duration control (`hours` / `days`, up to `90 days / 2160 hours`), live preview, and `confirmation_window_is_custom` tracking.
+- **Contextual Pending / Confirmed / Unverified Info Boxes**: Added dynamic explanation banners inside `Pending recheck` (explaining active window and explicitly flagging custom periods, automatic scan frequency + next scheduled run, and pass vs fail outcomes), `Confirmed broken`, and `Unverified`, plus elapsed wait timers under each pending link row.
+- **Dedicated Guide Tab (`tab=guide`)**: Added a bilingual (`IT/EN`) in-plugin Guide explaining live active configuration, the difference between `Unverified`, `Pending recheck`, and `Confirmed broken`, the full re-confirmation lifecycle, all link statuses, browser timeout verification, and email cooldown.
+- **Guided Permanent & Temporary Exceptions UI**: Added a step-by-step creation guide box, dynamic placeholders/hints per rule type (`domain`, `exact_url`, `pattern`, `status_code`), explicit `Permanent` vs `Temporary` duration controls (presets + custom hours/days/months), reason column, status badges (`Permanent`, `Temporary`, `Expired`), and empty-state guidance inside the **Exceptions** tab.
+- **Optional Dedicated Pending Recheck Schedule (`pending_recheck_schedule`)**: Kept **At the next scheduled full scan** (`next_scan`) as the default, and added an optional lightweight WP-Cron interval (`every_6_hours`, `every_12_hours`, `daily`, `every_2_days`) that rechecks *only* `pending_recheck` links (making 0 HTTP requests when none are pending) so shorter windows (e.g. `48h`) are honored even with weekly full scans.
+- **Clear Timing Warnings & Highlighted Settings Anchors**: Added unified IT/EN timing warnings across Overview, Pending Recheck, Settings (live JS preview), and Guide whenever the re-confirmation window is shorter than the scan/recheck interval. Clicking **Edit settings** from Overview/Pending/Guide scrolls smoothly to `#slg-reconfirm-setting` or `#slg-reconfirm-schedule-setting`, highlights the exact row, and focuses the control.
+- **Previously Reported Reminder Section in Emails**: When a new confirmed broken link triggers an email report, any already-reported `confirmed_broken` links within the cooldown window are now listed below in a muted gray **Previously reported** reminder box (with original report dates) without resetting their cooldown or triggering standalone repeat emails.
+- **Guide FAQ Section (`#slg-guide-faq`)**: Added bilingual FAQ cards covering email deduplication/reminders, weekly-scan vs 48h re-confirmation timing, automatic IT/EN localization, permanent/temporary exceptions, and clean logs.
+- **Unsaved Settings Warning**: Detects unsaved edits on the Settings tab (`IT/EN`), displaying a sticky warning bar with a direct **Save settings** button, an in-page confirmation modal when clicking tabs/links before saving, and a native `beforeunload` warning when closing or refreshing the page.
+
+### Changed
+- **Renamed "Timed ignore" to "Add to exceptions"**: Updated all inline row actions, banners, logs, and documentation (`Ignora a tempo` → `Aggiungi alle eccezioni`), with clear `Permanent` and `Temporary` options.
+- **Immediate Exception Sync**: Adding an `exact_url` exception immediately marks matching links as `ignored`; disabling or deleting an exception restores unmatched ignored links back to `unverified` for re-checking.
+- **Clean Scan Logs**: Removed noisy per-chunk `Scansione in corso` / `Scan in progress` percentage log entries so Scan Logs only record scan start, completion, manual stops, alerts, errors, and actions (and purges legacy intermediate rows on upgrade).
+- **Human-Readable Durations in Emails**: Updated `SLG_Mailer::build_html_report()` to display readable durations (e.g. `7 days (168 hours)` instead of `168 hours`).
+- **Complete IT / EN Localization Polish**: Localized link status labels in Overview and Detected Links tables (`SLG_I18n::format_link_status()`) and localized exception example placeholders (`example.com`, `/page`, `/archive/*` in English vs `esempio.com`, `/pagina`, `/archivio/*` in Italian).
+
 ## [1.1.6] - 2026-12-18
 ### Added
 - **Live Post/Menu Sync & Orphan Pruning**: Hooks `save_post`, `before_delete_post`, `wp_trash_post`, `transition_post_status`, and `wp_update_nav_menu_item` to remove deleted/replaced URLs immediately, plus full orphan cleanup during indexing and pre-sync before `recheck_pending()` / `verify_unverified()`.

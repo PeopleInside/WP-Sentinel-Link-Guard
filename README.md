@@ -17,13 +17,14 @@
 
 - **Full-Site Chunked Scanning (Zero Timeouts)**: Paginates through all published posts, pages, custom post types, excerpts, and custom menu links, verifying URLs in safe 18-second chunks with automatic WP-Cron continuation and real-time REST progress polling.
 - **Anti-False-Positive HTTP/2 Engine**: Uses fast `HEAD` requests with full `GET` fallback on any `>= 400` response (including `404`/`502` without `Range` header rejections), OpenSSL 3.5 unexpected-EOF handling, IPv4 timeout retries, `http:// -> https://` upgrade checks, and CDN/WAF/anti-bot detection.
-- **Multi-Hour / Multi-Day Re-Confirmation**: Transient outages remain in `pending_recheck`. Detailed HTML email digests via `wp_mail()` are dispatched **only** after a link fails repeatedly beyond your configured persistence window (e.g. 24h, 48h, or 72h).
-- **Manual Pending Link Recheck**: Re-verify all `pending_recheck` and `confirmed_broken` URLs on demand in one click.
+- **Customizable Multi-Hour / Multi-Day Re-Confirmation**: Transient outages remain in `pending_recheck` with live elapsed wait tracking. Choose presets (`24h`, `48h`, `72h`, `7d`, `14d`, `30d`) or a custom duration (up to 90 days / 2160h) in Settings before HTML email reports are dispatched via `wp_mail()`.
+- **Pending Link Recheck (Next Scan, Dedicated Cron, or Manual)**: Defaults to rechecking pending links on the next scheduled full scan, with an optional lightweight dedicated cron (`6h`, `12h`, `24h`, `48h` — zero requests when none are pending), live timing warnings, and one-click manual recheck.
+- **Built-In Guide Tab**: Explains active settings, the difference between `Unverified`, `Pending recheck`, and `Confirmed broken`, the full re-confirmation lifecycle, and all link statuses in Italian and English.
 - **Default WordPress Dashboard Widget**: Enabled out-of-the-box, displaying live scan progress, last completed scan, next scheduled WP-Cron run, and quick actions.
-- **Intuitive Exceptions Manager**: Ignore exact URLs, domains/subdomains, safe wildcard patterns, or specific HTTP status codes.
+- **Guided Permanent & Temporary Exceptions Manager**: Create permanent or auto-expiring temporary rules for exact URLs, domains/subdomains, safe wildcard patterns, or HTTP status codes—either from the guided **Exceptions** tab or via **Add to exceptions** on any link row.
 - **Automatic Bilingual Support (EN / IT)**: Automatically renders in **Italian** when WordPress is set to `it_*` and **English** for all other locales.
 - **OS-Adaptive Light / Dark UI**: Respects `prefers-color-scheme` automatically or allows manual Light/Dark override.
-- **Self-Cleaning Audit Log**: Redacts sensitive URL query parameters/credentials before persisting and prunes old entries automatically by TTL and row limit.
+- **Clean, Self-Cleaning Audit Log**: Records scan start, completion, interruptions, alerts, errors, and actions (no per-chunk progress spam), redacts sensitive query tokens, and prunes old entries automatically by TTL and row limit.
 - **Native WordPress GitHub Updates**: Integrates cleanly into **WordPress Admin → Plugins** and **Dashboard → Updates** via `PeopleInside/WP-Sentinel-Link-Guard` GitHub Releases (no custom update UI clutter).
 
 ---

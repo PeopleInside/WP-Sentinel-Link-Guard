@@ -5,14 +5,18 @@ defined( 'ABSPATH' ) || exit;
 
 final class SLG_Cron {
 
-	public const SCAN_HOOK     = 'slg_scheduled_scan_hook';
-	public const CONTINUE_HOOK = 'slg_continue_scan_hook';
-	public const MAINT_HOOK    = 'slg_daily_maintenance_hook';
+	public const SCAN_HOOK             = 'slg_scheduled_scan_hook';
+	public const CONTINUE_HOOK         = 'slg_continue_scan_hook';
+	public const PENDING_HOOK          = 'slg_pending_recheck_hook';
+	public const PENDING_CONTINUE_HOOK = 'slg_pending_recheck_continue_hook';
+	public const MAINT_HOOK            = 'slg_daily_maintenance_hook';
 
 	public static function init(): void {
 		add_filter( 'cron_schedules', array( self::class, 'register_schedules' ) );
 		add_action( self::SCAN_HOOK, array( self::class, 'handle_scheduled_scan' ) );
 		add_action( self::CONTINUE_HOOK, array( self::class, 'handle_continuation_scan' ) );
+		add_action( self::PENDING_HOOK, array( self::class, 'handle_pending_recheck' ) );
+		add_action( self::PENDING_CONTINUE_HOOK, array( self::class, 'handle_pending_continuation' ) );
 		add_action( self::MAINT_HOOK, array( self::class, 'handle_daily_maintenance' ) );
 	}
 
@@ -29,15 +33,26 @@ final class SLG_Cron {
 			'interval' => 12 * HOUR_IN_SECONDS,
 			'display'  => SLG_I18n::t( 'Ogni 12 ore', 'Every 12 hours' ),
 		);
+		$schedules['every_2_days'] = array(
+			'interval' => 48 * HOUR_IN_SECONDS,
+			'display'  => SLG_I18n::t( 'Ogni 48 ore (2 giorni)', 'Every 48 hours (2 days)' ),
+		);
 		return $schedules;
 	}
 
 	public static function schedule_events(): void {
 		$settings  = slg_get_settings();
 		$frequency = sanitize_key( (string) $settings['scan_frequency'] );
+		$re_sched  = sanitize_key( (string) ( $settings['pending_recheck_schedule'] ?? 'next_scan' ) );
 
 		if ( ! wp_next_scheduled( self::SCAN_HOOK ) ) {
 			wp_schedule_event( time() + 300, $frequency, self::SCAN_HOOK );
+		}
+		if ( 'next_scan' !== $re_sched && ! wp_next_scheduled( self::PENDING_HOOK ) ) {
+			wp_schedule_event( time() + 900, $re_sched, self::PENDING_HOOK );
+		} elseif ( 'next_scan' === $re_sched ) {
+			wp_clear_scheduled_hook( self::PENDING_HOOK );
+			wp_clear_scheduled_hook( self::PENDING_CONTINUE_HOOK );
 		}
 		if ( ! wp_next_scheduled( self::MAINT_HOOK ) ) {
 			wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', self::MAINT_HOOK );
@@ -53,14 +68,35 @@ final class SLG_Cron {
 		}
 	}
 
+	public static function schedule_pending_continuation( int $after_id ): void {
+		$args = array( max( 0, $after_id ) );
+		if ( ! wp_next_scheduled( self::PENDING_CONTINUE_HOOK, $args ) ) {
+			wp_schedule_single_event( time() + 5, self::PENDING_CONTINUE_HOOK, $args );
+			if ( function_exists( 'spawn_cron' ) ) {
+				spawn_cron();
+			}
+		}
+	}
+
 	public static function reschedule_scan( string $frequency ): void {
 		wp_clear_scheduled_hook( self::SCAN_HOOK );
 		wp_schedule_event( time() + 300, sanitize_key( $frequency ), self::SCAN_HOOK );
 	}
 
+	public static function reschedule_pending_recheck( string $schedule ): void {
+		wp_clear_scheduled_hook( self::PENDING_HOOK );
+		wp_clear_scheduled_hook( self::PENDING_CONTINUE_HOOK );
+		$clean = sanitize_key( $schedule );
+		if ( in_array( $clean, array( 'every_6_hours', 'every_12_hours', 'daily', 'every_2_days' ), true ) ) {
+			wp_schedule_event( time() + 900, $clean, self::PENDING_HOOK );
+		}
+	}
+
 	public static function clear_events(): void {
 		wp_clear_scheduled_hook( self::SCAN_HOOK );
 		wp_clear_scheduled_hook( self::CONTINUE_HOOK );
+		wp_clear_scheduled_hook( self::PENDING_HOOK );
+		wp_clear_scheduled_hook( self::PENDING_CONTINUE_HOOK );
 		wp_clear_scheduled_hook( self::MAINT_HOOK );
 	}
 
@@ -70,6 +106,14 @@ final class SLG_Cron {
 
 	public static function handle_continuation_scan(): void {
 		SLG_Scanner::run_scan( 'cron_continue', false );
+	}
+
+	public static function handle_pending_recheck(): void {
+		SLG_Scanner::recheck_pending_scheduled( 0, true );
+	}
+
+	public static function handle_pending_continuation( int $after_id = 0 ): void {
+		SLG_Scanner::recheck_pending_scheduled( max( 0, $after_id ), false );
 	}
 
 	public static function handle_daily_maintenance(): void {
@@ -84,9 +128,10 @@ final class SLG_Cron {
 	}
 
 	public static function get_schedule_summary(): array {
-		$state = slg_get_runtime_state();
-		$next  = wp_next_scheduled( self::SCAN_HOOK );
-		$mode = (string) ( $state['scan_mode'] ?? 'idle' );
+		$state        = slg_get_runtime_state();
+		$next         = wp_next_scheduled( self::SCAN_HOOK );
+		$next_pending = wp_next_scheduled( self::PENDING_HOOK );
+		$mode         = (string) ( $state['scan_mode'] ?? 'idle' );
 
 		if ( 'pending' === $mode || 'unverified' === $mode ) {
 			$total = (int) $state['recheck_total'];
@@ -98,21 +143,22 @@ final class SLG_Cron {
 		$pct = $total > 0 ? (int) min( 100, round( ( $done / $total ) * 100 ) ) : 0;
 
 		return array(
-			'scan_status'           => (string) $state['scan_status'],
-			'scan_mode'             => $mode,
-			'scan_started_at'       => (int) $state['scan_started_at'],
-			'scan_total_links'      => $total,
-			'scan_processed_links'  => $done,
-			'scan_percent'          => $pct,
-			'recheck_total'         => (int) $state['recheck_total'],
-			'recheck_processed'     => (int) $state['recheck_processed'],
-			'recheck_healthy'       => (int) $state['recheck_healthy'],
-			'recheck_waf'           => (int) $state['recheck_waf'],
-			'recheck_still_pending' => (int) $state['recheck_still_pending'],
-			'last_notice'           => (string) $state['last_notice'],
-			'last_scan_at'          => (int) $state['last_scan_at'],
-			'last_scan_duration_ms' => (int) $state['last_scan_duration_ms'],
-			'next_scan_at'          => is_int( $next ) ? $next : 0,
+			'scan_status'             => (string) $state['scan_status'],
+			'scan_mode'               => $mode,
+			'scan_started_at'         => (int) $state['scan_started_at'],
+			'scan_total_links'        => $total,
+			'scan_processed_links'    => $done,
+			'scan_percent'            => $pct,
+			'recheck_total'           => (int) $state['recheck_total'],
+			'recheck_processed'       => (int) $state['recheck_processed'],
+			'recheck_healthy'         => (int) $state['recheck_healthy'],
+			'recheck_waf'             => (int) $state['recheck_waf'],
+			'recheck_still_pending'   => (int) $state['recheck_still_pending'],
+			'last_notice'             => (string) $state['last_notice'],
+			'last_scan_at'            => (int) $state['last_scan_at'],
+			'last_scan_duration_ms'   => (int) $state['last_scan_duration_ms'],
+			'next_scan_at'            => is_int( $next ) ? $next : 0,
+			'next_pending_recheck_at' => is_int( $next_pending ) ? $next_pending : 0,
 		);
 	}
 
@@ -160,6 +206,9 @@ final class SLG_Cron {
 		$next_label = $summary['next_scan_at'] > 0
 			? wp_date( $date_fmt, $summary['next_scan_at'] )
 			: SLG_I18n::t( 'Non pianificata', 'Not scheduled' );
+		$next_pending_label = $summary['next_pending_recheck_at'] > 0
+			? wp_date( $date_fmt, $summary['next_pending_recheck_at'] )
+			: '';
 
 		$is_running    = ( 'running' === $summary['scan_status'] );
 		$is_pending    = ( 'pending' === $summary['scan_mode'] );
@@ -222,6 +271,7 @@ final class SLG_Cron {
 				'counts'                    => $counts,
 				'last_label'                => $last_label,
 				'next_label'                => $next_label,
+				'next_pending_label'        => $next_pending_label,
 				'progress_title'            => $progress_title,
 				'subtitle'                  => $subtitle,
 				'browser_verify_candidates' => $is_running ? array() : SLG_Scanner::get_browser_verify_candidates(),

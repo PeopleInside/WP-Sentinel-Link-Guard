@@ -3,7 +3,7 @@
  * Plugin Name:       Sentinel Link Guard
  * Plugin URI:        https://github.com/PeopleInside/WP-Sentinel-Link-Guard
  * Description:       Production-ready anti-false-positive broken link monitor for WordPress 7.2 with chunked timeout-free scanning, multi-hour/day re-confirmation, selective email reports, default dashboard widget, exceptions manager, OS light/dark theme, GitHub auto-updates, and self-cleaning logs.
- * Version:           1.1.6
+ * Version:           1.1.7
  * Requires at least: 7.2
  * Tested up to:      7.2
  * Requires PHP:      8.5
@@ -19,7 +19,7 @@ declare(strict_types=1);
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SLG_VERSION', '1.1.6' );
+define( 'SLG_VERSION', '1.1.7' );
 define( 'SLG_PLUGIN_FILE', __FILE__ );
 define( 'SLG_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SLG_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -47,8 +47,10 @@ function slg_get_default_settings(): array {
 		'theme_preference'           => 'system', // 'system' | 'light' | 'dark'
 		'dashboard_widget_enabled'   => true,     // Enabled by default on WP Dashboard
 		'scan_frequency'             => 'every_6_hours',
-		'confirmation_window_hours'  => 24,       // Multi-hour/day re-confirmation required
-		'min_consecutive_failures'   => 2,
+		'confirmation_window_hours'     => 24,          // Multi-hour/day re-confirmation required
+		'confirmation_window_is_custom' => false,       // Tracks explicit custom duration selection
+		'pending_recheck_schedule'      => 'next_scan', // 'next_scan' | 'every_6_hours' | 'every_12_hours' | 'daily' | 'every_2_days'
+		'min_consecutive_failures'      => 2,
 		'head_to_get_fallback'       => true,
 		'waf_grace_mode'             => true,
 		'request_timeout_sec'        => 8,
