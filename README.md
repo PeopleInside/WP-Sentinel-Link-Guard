@@ -1,10 +1,13 @@
 # Sentinel Link Guard for WordPress 7.2
 
-[![Latest Release](https://img.shields.io/github/v/release/PeopleInside/WP-Sentinel-Link-Guard?style=flat-square&color=2563eb)](https://github.com/PeopleInside/WP-Sentinel-Link-Guard/releases)
-[![WordPress Tested](https://img.shields.io/badge/WordPress-7.2-21759b?style=flat-square&logo=wordpress&logoColor=white)](https://wordpress.org/)
-[![PHP Version](https://img.shields.io/badge/PHP-8.5%2B-777bb4?style=flat-square&logo=php&logoColor=white)](https://www.php.net/)
-[![License](https://img.shields.io/badge/License-GPLv2%2B-16a34a?style=flat-square)](https://www.gnu.org/licenses/gpl-2.0.html)
-[![Release Workflow](https://img.shields.io/github/actions/workflow/status/PeopleInside/WP-Sentinel-Link-Guard/release.yml?style=flat-square&label=Release%20ZIP)](https://github.com/PeopleInside/WP-Sentinel-Link-Guard/actions)
+![License](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)
+![PHP](https://img.shields.io/badge/PHP-8.5%2B-777BB4.svg)
+![WordPress](https://img.shields.io/badge/WordPress-7.2%2B-21759B.svg)
+![GitHub Release](https://img.shields.io/github/v/release/PeopleInside/WP-Sentinel-Link-Guard?label=Release&sort=semver)
+
+**Sentinel Link Guard** is a production-ready, security-hardened WordPress 7.2 plugin by **peopleinside** designed to detect broken links accurately—eliminating the false positives and timeouts common in legacy local link checkers.
+
+---
 
 **Sentinel Link Guard** is a production-ready, security-hardened WordPress 7.2 plugin by **peopleinside** designed to detect broken links accurately—eliminating the false positives and timeouts common in legacy local link checkers.
 
