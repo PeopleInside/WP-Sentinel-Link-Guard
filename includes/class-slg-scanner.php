@@ -8,7 +8,7 @@ final class SLG_Scanner {
 	private const MUTEX_KEY       = 'slg_scan_mutex';
 	private const STOP_FLAG_KEY   = 'slg_stop_flag';
 	private const MUTEX_TTL       = 180; // 3 minutes per chunk
-	private const TIME_BUDGET_SEC = 16;  // Safe margin under PHP max_execution_time=30s
+	private const TIME_BUDGET_SEC = 12;  // Budget + worst-case single URL (PER_URL_CAP_SEC) stays under 30s
 	private const PER_URL_CAP_SEC = 17.0; // Total per-URL budget allowing HEAD + IPv4 Browser GET + Direct cURL fallback
 
 	/**
@@ -115,7 +115,7 @@ final class SLG_Scanner {
 		);
 	}
 
-	private static function sync_posts_for_statuses( array $statuses ): void {
+	public static function sync_posts_for_statuses( array $statuses ): void {
 		global $wpdb;
 		if ( empty( $statuses ) ) {
 			return;
@@ -143,7 +143,7 @@ final class SLG_Scanner {
 	public static function stop_scan(): array {
 		set_transient( self::STOP_FLAG_KEY, 1, 90 );
 		wp_clear_scheduled_hook( SLG_Cron::CONTINUE_HOOK );
-		delete_transient( self::MUTEX_KEY );
+		self::lock_clear( 'scan' );
 
 		$state                          = slg_get_runtime_state();
 		$notice                         = SLG_I18n::t( 'Scansione o ricontrollo interrotto manualmente.', 'Scan or recheck stopped manually.' );
@@ -179,6 +179,53 @@ final class SLG_Scanner {
 		return ! empty( $state['stop_requested'] );
 	}
 
+	/**
+	 * Atomic lock built on INSERT IGNORE against the unique wp_options.option_name key
+	 * (get_transient()+set_transient() is racy and may be served by a non-shared object cache).
+	 */
+	public static function lock_acquire( string $name, string $token, int $ttl ): bool {
+		global $wpdb;
+		$key   = 'slg_lock_' . sanitize_key( $name );
+		$value = $token . '|' . ( time() + $ttl );
+		$ins   = $wpdb->query(
+			$wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $key, $value )
+		);
+		if ( 1 === (int) $ins ) {
+			return true;
+		}
+		$current = (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $key ) );
+		$parts   = explode( '|', $current );
+		$expires = (int) ( $parts[1] ?? 0 );
+		if ( '' === $current || $expires < time() ) {
+			// Expired/stale lock: take over atomically (only one caller can match the old value).
+			$took = $wpdb->query(
+				$wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", $value, $key, $current )
+			);
+			return 1 === (int) $took;
+		}
+		return false;
+	}
+
+	public static function lock_held( string $name, string $token ): bool {
+		global $wpdb;
+		$key     = 'slg_lock_' . sanitize_key( $name );
+		$current = (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $key ) );
+		return str_starts_with( $current, $token . '|' );
+	}
+
+	public static function lock_release( string $name, string $token ): void {
+		global $wpdb;
+		$key = 'slg_lock_' . sanitize_key( $name );
+		$wpdb->query(
+			$wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value LIKE %s", $key, $wpdb->esc_like( $token . '|' ) . '%' )
+		);
+	}
+
+	public static function lock_clear( string $name ): void {
+		global $wpdb;
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s", 'slg_lock_' . sanitize_key( $name ) ) );
+	}
+
 	private static function clear_stop_flag(): void {
 		delete_transient( self::STOP_FLAG_KEY );
 		wp_cache_delete( '_transient_' . self::STOP_FLAG_KEY, 'options' );
@@ -206,7 +253,7 @@ final class SLG_Scanner {
 		}
 
 		$token = wp_generate_uuid4();
-		if ( false !== get_transient( self::MUTEX_KEY ) ) {
+		if ( ! self::lock_acquire( 'scan', $token, self::MUTEX_TTL ) ) {
 			$state = slg_get_runtime_state();
 			$total = (int) $state['scan_total_links'];
 			$done  = (int) $state['scan_processed_links'];
@@ -219,7 +266,9 @@ final class SLG_Scanner {
 			);
 		}
 
-		set_transient( self::MUTEX_KEY, $token, self::MUTEX_TTL );
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 60 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best effort.
+		}
 		$started_at = microtime( true );
 
 		try {
@@ -277,7 +326,7 @@ final class SLG_Scanner {
 					$stopped = true;
 					break;
 				}
-				if ( get_transient( self::MUTEX_KEY ) !== $token ) {
+				if ( ! self::lock_held( 'scan', $token ) ) {
 					break;
 				}
 				if ( $checked > 0 && ( microtime( true ) - $started_at ) >= self::TIME_BUDGET_SEC ) {
@@ -309,7 +358,7 @@ final class SLG_Scanner {
 						$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status != 'ignored' AND last_cycle_id >= %d", $cycle_id )
 					);
 					$state['scan_processed_links'] = $live_done;
-					update_option( SLG_STATE_KEY, $state, false );
+					slg_update_runtime_state( array( 'scan_processed_links' => $live_done ) );
 				}
 			}
 
@@ -354,7 +403,14 @@ final class SLG_Scanner {
 				$state['scan_mode']            = 'full';
 				$state['scan_total_links']     = $total;
 				$state['scan_processed_links'] = $processed;
-				update_option( SLG_STATE_KEY, $state, false );
+				slg_update_runtime_state(
+					array(
+						'scan_status'          => 'running',
+						'scan_mode'            => 'full',
+						'scan_total_links'     => $total,
+						'scan_processed_links' => $processed,
+					)
+				);
 
 				// Always schedule WP-Cron continuation so scans finish even if the browser tab is closed or refreshed.
 				SLG_Cron::schedule_continuation();
@@ -415,9 +471,7 @@ final class SLG_Scanner {
 				'notice'      => $done_notice,
 			);
 		} finally {
-			if ( get_transient( self::MUTEX_KEY ) === $token ) {
-				delete_transient( self::MUTEX_KEY );
-			}
+			self::lock_release( 'scan', $token );
 		}
 	}
 
@@ -506,9 +560,11 @@ final class SLG_Scanner {
 		if ( '' === trim( $html ) ) {
 			return $found;
 		}
-		if ( preg_match_all( '/<a\s[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)<\/a>/is', $html, $matches, PREG_SET_ORDER ) ) {
+		if ( preg_match_all( '/<a\b[^>]*?\shref\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+))[^>]*>(.*?)<\/a>/is', $html, $matches, PREG_SET_ORDER ) ) {
 			foreach ( $matches as $match ) {
-				$normalized = self::normalize_extracted_url( $match[1] );
+				$href       = '' !== ( $match[1] ?? '' ) ? $match[1] : ( '' !== ( $match[2] ?? '' ) ? $match[2] : (string) ( $match[3] ?? '' ) );
+				$match[2]   = (string) ( $match[4] ?? '' );
+				$normalized = self::normalize_extracted_url( $href );
 				if ( '' === $normalized ) {
 					continue;
 				}
@@ -535,6 +591,14 @@ final class SLG_Scanner {
 			$url = home_url( $url );
 		}
 		if ( ! str_starts_with( $url, 'http://' ) && ! str_starts_with( $url, 'https://' ) ) {
+			return '';
+		}
+		// Fragments never reach the server: strip them so #a/#b variants are not probed as separate links.
+		$hash_pos = strpos( $url, '#' );
+		if ( false !== $hash_pos ) {
+			$url = substr( $url, 0, $hash_pos );
+		}
+		if ( '' === $url || strlen( $url ) > 2000 || preg_match( '/[\x00-\x1F\x7F\s]/', $url ) ) {
 			return '';
 		}
 		return $url;
@@ -845,7 +909,8 @@ final class SLG_Scanner {
 		}
 
 		for ( $hop = 0; $hop < 5; $hop++ ) {
-			$safety = self::validate_external_url_ssrf( $current );
+			$ips    = array();
+			$safety = self::validate_external_url_ssrf( $current, $ips );
 			if ( is_wp_error( $safety ) ) {
 				return array(
 					'is_error'   => true,
@@ -863,6 +928,10 @@ final class SLG_Scanner {
 			}
 
 			curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+			$pin = self::curl_resolve_entries( $current, $ips, false );
+			if ( ! empty( $pin ) && defined( 'CURLOPT_RESOLVE' ) ) {
+				curl_setopt( $ch, CURLOPT_RESOLVE, $pin );
+			}
 			curl_setopt( $ch, CURLOPT_HEADER, true );
 			curl_setopt( $ch, CURLOPT_NOBODY, true );
 			curl_setopt( $ch, CURLOPT_FOLLOWLOCATION, false );
@@ -964,7 +1033,8 @@ final class SLG_Scanner {
 		}
 
 		for ( $hop = 0; $hop < 5; $hop++ ) {
-			$safety = self::validate_external_url_ssrf( $current );
+			$ips    = array();
+			$safety = self::validate_external_url_ssrf( $current, $ips );
 			if ( is_wp_error( $safety ) ) {
 				return array(
 					'is_error'   => true,
@@ -982,6 +1052,10 @@ final class SLG_Scanner {
 			}
 
 			curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+			$pin = self::curl_resolve_entries( $current, $ips, true );
+			if ( ! empty( $pin ) && defined( 'CURLOPT_RESOLVE' ) ) {
+				curl_setopt( $ch, CURLOPT_RESOLVE, $pin );
+			}
 			curl_setopt( $ch, CURLOPT_HEADER, true );
 			curl_setopt( $ch, CURLOPT_NOBODY, false );
 			curl_setopt( $ch, CURLOPT_FOLLOWLOCATION, false );
@@ -1071,7 +1145,8 @@ final class SLG_Scanner {
 	private static function request_with_validated_redirects( string $url, array $base_args ): mixed {
 		$current = str_replace( ' ', '%20', $url );
 		for ( $hop = 0; $hop < 5; $hop++ ) {
-			$safety = self::validate_external_url_ssrf( $current );
+			$ips    = array();
+			$safety = self::validate_external_url_ssrf( $current, $ips );
 			if ( is_wp_error( $safety ) ) {
 				return $safety;
 			}
@@ -1079,7 +1154,23 @@ final class SLG_Scanner {
 			$hop_args['redirection']        = 0;
 			$hop_args['reject_unsafe_urls'] = false;
 
-			$resp = wp_remote_request( $current, $hop_args );
+			$pin_cb = null;
+			$pin    = self::curl_resolve_entries( $current, $ips, false );
+			if ( ! empty( $pin ) && defined( 'CURLOPT_RESOLVE' ) ) {
+				$pin_cb = static function ( mixed $handle ) use ( $pin ): void {
+					if ( $handle instanceof CurlHandle ) {
+						curl_setopt( $handle, CURLOPT_RESOLVE, $pin );
+					}
+				};
+				add_action( 'http_api_curl', $pin_cb, 98, 1 );
+			}
+			try {
+				$resp = wp_remote_request( $current, $hop_args );
+			} finally {
+				if ( null !== $pin_cb ) {
+					remove_action( 'http_api_curl', $pin_cb, 98 );
+				}
+			}
 			if ( is_wp_error( $resp ) ) {
 				return $resp;
 			}
@@ -1169,7 +1260,47 @@ final class SLG_Scanner {
 		return false;
 	}
 
-	private static function validate_external_url_ssrf( string $url ): bool|WP_Error {
+	/**
+	 * Returns true when an IP literal is a public, routable address (IPv4 and IPv6, incl. IPv4-mapped IPv6 and CGNAT).
+	 */
+	private static function is_public_ip( string $ip ): bool {
+		$ip = strtolower( trim( $ip, '[] ' ) );
+		if ( false === filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+			return false;
+		}
+		if ( str_contains( $ip, ':' ) ) {
+			if ( '::' === $ip || '::1' === $ip || str_starts_with( $ip, 'fe8' ) || str_starts_with( $ip, 'fe9' ) || str_starts_with( $ip, 'fea' ) || str_starts_with( $ip, 'feb' ) || str_starts_with( $ip, 'fc' ) || str_starts_with( $ip, 'fd' ) || str_starts_with( $ip, 'ff' ) ) {
+				return false;
+			}
+			if ( preg_match( '/^(?:0{0,4}:){2,5}(?:ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/', $ip, $m ) ) {
+				return self::is_public_ip( $m[1] );
+			}
+			if ( str_starts_with( $ip, '64:ff9b:' ) ) {
+				$bin = inet_pton( $ip );
+				return false !== $bin && 16 === strlen( $bin ) && self::is_public_ip( (string) inet_ntop( substr( $bin, 12, 4 ) ) );
+			}
+			if ( str_starts_with( $ip, '::ffff:' ) || str_starts_with( $ip, '2001:db8' ) ) {
+				return false;
+			}
+			return false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );
+		}
+		$long = ip2long( $ip );
+		if ( false === $long ) {
+			return false;
+		}
+		// 100.64.0.0/10 (carrier-grade NAT) is not covered by PHP's private/reserved flags.
+		if ( $long >= ip2long( '100.64.0.0' ) && $long <= ip2long( '100.127.255.255' ) ) {
+			return false;
+		}
+		return false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );
+	}
+
+	/**
+	 * Validates a URL against SSRF (IPv4 + IPv6 DNS, bracketed IPv6 literals, reserved names) and
+	 * returns the vetted IPs in $ips so callers can pin them (anti DNS-rebinding).
+	 */
+	private static function validate_external_url_ssrf( string $url, ?array &$ips = null ): bool|WP_Error {
+		$ips   = array();
 		$parts = wp_parse_url( $url );
 		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
 			return new WP_Error( 'slg_invalid_url', SLG_I18n::t( 'URL non valido.', 'Invalid URL.' ) );
@@ -1180,29 +1311,78 @@ final class SLG_Scanner {
 			return new WP_Error( 'slg_bad_scheme', SLG_I18n::t( 'Schema URL non consentito.', 'URL scheme not allowed.' ) );
 		}
 
-		$host      = $parts['host'];
+		$host      = rtrim( strtolower( trim( (string) $parts['host'], '[]' ) ), '.' );
 		$site_host = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
-		if ( '' !== $site_host && strtolower( $host ) === $site_host ) {
+		if ( '' === $host ) {
+			return new WP_Error( 'slg_invalid_url', SLG_I18n::t( 'URL non valido.', 'Invalid URL.' ) );
+		}
+		if ( '' !== $site_host && $host === $site_host ) {
 			return true;
 		}
 
-		if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
-			if ( false === filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+		$blocked = new WP_Error( 'slg_ssrf_dns', SLG_I18n::t( 'Risoluzione DNS verso rete interna bloccata.', 'Internal network DNS resolution blocked.' ) );
+		if ( 'localhost' === $host || str_ends_with( $host, '.localhost' ) || str_ends_with( $host, '.local' ) || str_ends_with( $host, '.internal' ) || str_ends_with( $host, '.lan' ) ) {
+			return $blocked;
+		}
+
+		if ( false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			if ( ! self::is_public_ip( $host ) ) {
 				return new WP_Error( 'slg_private_ip', SLG_I18n::t( 'Indirizzo IP privato o riservato bloccato.', 'Private or reserved IP blocked.' ) );
 			}
+			$ips = array( $host );
 			return true;
 		}
 
-		$ips = gethostbynamel( $host );
-		if ( is_array( $ips ) ) {
-			foreach ( $ips as $ip ) {
-				if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-					return new WP_Error( 'slg_ssrf_dns', SLG_I18n::t( 'Risoluzione DNS verso rete interna bloccata.', 'Internal network DNS resolution blocked.' ) );
+		$resolved = array();
+		$v4       = gethostbynamel( $host );
+		if ( is_array( $v4 ) ) {
+			$resolved = $v4;
+		}
+		if ( function_exists( 'dns_get_record' ) && defined( 'DNS_AAAA' ) ) {
+			$v6 = @dns_get_record( $host, DNS_AAAA ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- DNS failures are handled as unresolved.
+			if ( is_array( $v6 ) ) {
+				foreach ( $v6 as $rec ) {
+					if ( ! empty( $rec['ipv6'] ) ) {
+						$resolved[] = (string) $rec['ipv6'];
+					}
 				}
 			}
 		}
 
+		foreach ( $resolved as $ip ) {
+			if ( ! self::is_public_ip( (string) $ip ) ) {
+				return $blocked;
+			}
+		}
+
+		$ips = array_values( array_unique( $resolved ) );
 		return true;
+	}
+
+	/**
+	 * Builds CURLOPT_RESOLVE entries pinning the already-vetted IPs (prevents DNS rebinding between check and connect).
+	 *
+	 * @return string[]
+	 */
+	private static function curl_resolve_entries( string $url, array $ips, bool $v4_only ): array {
+		if ( empty( $ips ) ) {
+			return array();
+		}
+		$parts = wp_parse_url( $url );
+		$host  = isset( $parts['host'] ) ? trim( strtolower( (string) $parts['host'] ), '[]' ) : '';
+		if ( '' === $host || false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			return array();
+		}
+		$port  = isset( $parts['port'] ) ? (int) $parts['port'] : ( 'https' === strtolower( (string) ( $parts['scheme'] ?? 'http' ) ) ? 443 : 80 );
+		$addrs = array();
+		foreach ( $ips as $ip ) {
+			$is_v6 = str_contains( (string) $ip, ':' );
+			if ( $v4_only && $is_v6 ) {
+				continue;
+			}
+			$addrs[] = $is_v6 ? '[' . $ip . ']' : (string) $ip;
+		}
+		return empty( $addrs ) ? array() : array( $host . ':' . $port . ':' . implode( ',', $addrs ) );
 	}
 
 	private static function persist_probe_result( array $row, array $probe, array $settings, array $rules, int $cycle_id ): string {
@@ -1212,6 +1392,7 @@ final class SLG_Scanner {
 		$now_mysql = current_time( 'mysql', true );
 		$now_ts    = time();
 		$http_code = $probe['http_code'];
+		$probe['error'] = function_exists( 'mb_substr' ) ? mb_substr( (string) $probe['error'], 0, 250, 'UTF-8' ) : substr( (string) $probe['error'], 0, 250 );
 
 		if ( SLG_Exceptions::matches( (string) $row['url'], $http_code, $rules ) ) {
 			$wpdb->update(
@@ -1501,7 +1682,7 @@ final class SLG_Scanner {
 		}
 
 		$token = wp_generate_uuid4();
-		if ( false !== get_transient( self::MUTEX_KEY ) ) {
+		if ( ! self::lock_acquire( 'scan', $token, self::MUTEX_TTL ) ) {
 			$state = slg_get_runtime_state();
 			return array(
 				'status'        => 'in_progress',
@@ -1514,7 +1695,9 @@ final class SLG_Scanner {
 			);
 		}
 
-		set_transient( self::MUTEX_KEY, $token, self::MUTEX_TTL );
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 60 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best effort.
+		}
 		$started_at = microtime( true );
 
 		try {
@@ -1582,7 +1765,7 @@ final class SLG_Scanner {
 					$stopped = true;
 					break;
 				}
-				if ( $checked > 0 && ( microtime( true ) - $started_at ) >= 14 ) {
+				if ( $checked > 0 && ( microtime( true ) - $started_at ) >= self::TIME_BUDGET_SEC ) {
 					break;
 				}
 
@@ -1601,7 +1784,14 @@ final class SLG_Scanner {
 				}
 
 				if ( 0 === $checked % 3 ) {
-					update_option( SLG_STATE_KEY, $state, false );
+					slg_update_runtime_state(
+						array(
+							'recheck_processed'     => $state['recheck_processed'],
+							'recheck_healthy'       => $state['recheck_healthy'],
+							'recheck_waf'           => $state['recheck_waf'],
+							'recheck_still_pending' => $state['recheck_still_pending'],
+						)
+					);
 				}
 			}
 
@@ -1666,7 +1856,17 @@ final class SLG_Scanner {
 				$state['scan_status']   = 'running';
 				$state['scan_mode']     = $mode;
 				$state['recheck_total'] = $total_rec;
-				update_option( SLG_STATE_KEY, $state, false );
+				slg_update_runtime_state(
+					array(
+						'scan_status'           => 'running',
+						'scan_mode'             => $mode,
+						'recheck_total'         => $total_rec,
+						'recheck_processed'     => $proc_rec,
+						'recheck_healthy'       => $h_cnt,
+						'recheck_waf'           => $w_cnt,
+						'recheck_still_pending' => $p_cnt,
+					)
+				);
 
 				return array(
 					'status'        => 'in_progress',
@@ -1731,9 +1931,7 @@ final class SLG_Scanner {
 				'notice'        => $notice,
 			);
 		} finally {
-			if ( get_transient( self::MUTEX_KEY ) === $token ) {
-				delete_transient( self::MUTEX_KEY );
-			}
+			self::lock_release( 'scan', $token );
 		}
 	}
 

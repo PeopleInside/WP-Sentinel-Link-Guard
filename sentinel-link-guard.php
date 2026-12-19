@@ -3,10 +3,10 @@
  * Plugin Name:       Sentinel Link Guard
  * Plugin URI:        https://github.com/PeopleInside/WP-Sentinel-Link-Guard
  * Description:       Production-ready anti-false-positive broken link monitor for WordPress 7.2 with chunked timeout-free scanning, multi-hour/day re-confirmation, selective email reports, default dashboard widget, exceptions manager, OS light/dark theme, GitHub auto-updates, and self-cleaning logs.
- * Version:           1.1.7
+ * Version:           1.1.8
  * Requires at least: 7.2
  * Tested up to:      7.2
- * Requires PHP:      8.5
+ * Requires PHP:      8.3
  * Author:            peopleinside
  * Author URI:        https://github.com/PeopleInside
  * Update URI:        https://github.com/PeopleInside/WP-Sentinel-Link-Guard
@@ -19,7 +19,7 @@ declare(strict_types=1);
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SLG_VERSION', '1.1.7' );
+define( 'SLG_VERSION', '1.1.8' );
 define( 'SLG_PLUGIN_FILE', __FILE__ );
 define( 'SLG_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SLG_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -46,8 +46,8 @@ function slg_get_default_settings(): array {
 	return array(
 		'theme_preference'           => 'system', // 'system' | 'light' | 'dark'
 		'dashboard_widget_enabled'   => true,     // Enabled by default on WP Dashboard
-		'scan_frequency'             => 'every_6_hours',
-		'confirmation_window_hours'     => 24,          // Multi-hour/day re-confirmation required
+		'scan_frequency'             => 'weekly',    // 7 days
+		'confirmation_window_hours'     => 168,         // 7 days re-confirmation before a link is reported broken
 		'confirmation_window_is_custom' => false,       // Tracks explicit custom duration selection
 		'pending_recheck_schedule'      => 'next_scan', // 'next_scan' | 'every_6_hours' | 'every_12_hours' | 'daily' | 'every_2_days'
 		'min_consecutive_failures'      => 2,
@@ -63,6 +63,7 @@ function slg_get_default_settings(): array {
 		'log_retention_days'         => 14,
 		'log_max_entries'            => 500,
 		'auto_clean_logs'            => true,
+		'delete_data_on_uninstall'   => false,    // Keep links, settings and stats when the plugin is deleted
 	);
 }
 
@@ -107,6 +108,17 @@ function slg_get_runtime_state(): array {
 	return wp_parse_args( $state, $defaults );
 }
 
+/**
+ * Atomically-ish merges changes into the runtime state using a fresh read, so concurrent writers
+ * (e.g. a Stop click) are never overwritten by a stale in-memory copy.
+ */
+function slg_update_runtime_state( array $changes ): array {
+	wp_cache_delete( SLG_STATE_KEY, 'options' );
+	$state = array_merge( slg_get_runtime_state(), $changes );
+	update_option( SLG_STATE_KEY, $state, false );
+	return $state;
+}
+
 register_activation_hook(
 	__FILE__,
 	static function (): void {
@@ -134,7 +146,7 @@ register_deactivation_hook(
 	__FILE__,
 	static function (): void {
 		SLG_Cron::clear_events();
-		delete_transient( 'slg_scan_mutex' );
+		SLG_Scanner::lock_clear( 'scan' );
 		SLG_Logger::log(
 			'INFO',
 			SLG_I18n::t( 'Plugin disattivato', 'Plugin deactivated' ),
@@ -149,8 +161,8 @@ register_deactivation_hook(
 add_action(
 	'plugins_loaded',
 	static function (): void {
-		SLG_Database::maybe_upgrade();
 		SLG_Cron::init();
+		SLG_Database::maybe_upgrade();
 		SLG_Scanner::init_hooks();
 		SLG_Updater::init();
 		SLG_Dashboard_Widget::init();

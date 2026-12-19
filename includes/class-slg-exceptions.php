@@ -48,7 +48,7 @@ final class SLG_Exceptions {
 				? (int) $rule['status_code_filter']
 				: null;
 
-			if ( null !== $filter && null !== $http_code && $filter !== $http_code ) {
+			if ( null !== $filter && $filter !== $http_code ) {
 				continue;
 			}
 
@@ -84,6 +84,33 @@ final class SLG_Exceptions {
 		return false;
 	}
 
+	/**
+	 * Normalizes and validates a rule value per type; returns '' when invalid
+	 * (prevents silent no-op rules such as "https://example.com/" as a domain, or a catch-all "*" pattern).
+	 */
+	private static function normalize_rule_value( string $type, string $value ): string {
+		$value = trim( $value );
+		switch ( $type ) {
+			case 'domain':
+				$host = str_contains( $value, '://' )
+					? (string) wp_parse_url( $value, PHP_URL_HOST )
+					: (string) preg_replace( '#[/?\#].*$#', '', $value );
+				$host = strtolower( trim( (string) preg_replace( '/:\d+$/', '', $host ), '. ' ) );
+				if ( function_exists( 'idn_to_ascii' ) && 1 === preg_match( '/[^\x00-\x7F]/', $host ) ) {
+					$ascii = idn_to_ascii( $host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46 );
+					$host  = false !== $ascii ? $ascii : '';
+				}
+				return ( str_contains( $host, '.' ) && 1 === preg_match( '/^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$/', $host ) ) ? $host : '';
+			case 'exact_url':
+				return 1 === preg_match( '#^https?://[^\s]+$#i', $value ) ? $value : '';
+			case 'pattern':
+				return strlen( str_replace( '*', '', $value ) ) >= 4 ? $value : '';
+			case 'status_code':
+				return ( ctype_digit( $value ) && (int) $value >= 100 && (int) $value <= 599 ) ? (string) (int) $value : '';
+		}
+		return '';
+	}
+
 	public static function add_rule( string $type, string $value, ?int $status_code_filter, string $reason, ?string $expires_at = null ): int|false {
 		global $wpdb;
 
@@ -96,6 +123,7 @@ final class SLG_Exceptions {
 		$raw_reason   = sanitize_text_field( trim( $reason ) );
 		$clean_value  = function_exists( 'mb_substr' ) ? mb_substr( $raw_value, 0, 500, 'UTF-8' ) : substr( $raw_value, 0, 500 );
 		$clean_reason = function_exists( 'mb_substr' ) ? mb_substr( $raw_reason, 0, 255, 'UTF-8' ) : substr( $raw_reason, 0, 255 );
+		$clean_value = self::normalize_rule_value( $type, $clean_value );
 		if ( '' === $clean_value ) {
 			return false;
 		}
@@ -134,7 +162,7 @@ final class SLG_Exceptions {
 		$rule_id = (int) $wpdb->insert_id;
 
 		// Immediately mark matching exact_url links as ignored so tables and counters reflect the new rule right away.
-		if ( 'exact_url' === $type ) {
+		if ( 'exact_url' === $type && ! isset( $data['status_code_filter'] ) ) {
 			$links_table = SLG_Database::links_table();
 			$url_hash    = hash( 'sha256', untrailingslashit( $clean_value ) );
 			$url_hash_tr = hash( 'sha256', trailingslashit( $clean_value ) );

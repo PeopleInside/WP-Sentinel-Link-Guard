@@ -166,7 +166,7 @@ final class SLG_Admin {
 
 		$freq = in_array( $input['scan_frequency'] ?? '', array( 'every_4_hours', 'every_6_hours', 'every_12_hours', 'daily', 'weekly' ), true )
 			? $input['scan_frequency']
-			: 'every_6_hours';
+			: 'weekly';
 
 		$preset_hours = array_keys( SLG_I18n::get_confirmation_window_presets() );
 		$raw_preset   = sanitize_key( (string) ( $input['confirmation_window_preset'] ?? '' ) );
@@ -181,7 +181,7 @@ final class SLG_Admin {
 			$window_h  = (int) $raw_preset;
 			$is_custom = false;
 		} else {
-			$window_h  = max( 1, min( 2160, (int) ( $input['confirmation_window_hours'] ?? 24 ) ) );
+			$window_h  = max( 1, min( 2160, (int) ( $input['confirmation_window_hours'] ?? 168 ) ) );
 			$is_custom = ! in_array( $window_h, $preset_hours, true ) || ! empty( $input['confirmation_window_is_custom'] );
 		}
 
@@ -210,6 +210,7 @@ final class SLG_Admin {
 			'log_retention_days'            => max( 1, min( 90, (int) ( $input['log_retention_days'] ?? 14 ) ) ),
 			'log_max_entries'               => max( 50, min( 5000, (int) ( $input['log_max_entries'] ?? 500 ) ) ),
 			'auto_clean_logs'               => ! empty( $input['auto_clean_logs'] ),
+			'delete_data_on_uninstall'      => ! empty( $input['delete_data_on_uninstall'] ),
 		);
 
 		$prev = slg_get_settings();
@@ -423,10 +424,10 @@ final class SLG_Admin {
 		$waf        = (int) $counts['waf_protected'];
 		$healthy    = (int) $counts['healthy'];
 		$is_running = ( 'running' === $live['scan_status'] );
-		$window_h   = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
+		$window_h   = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
 		$window_lbl = SLG_I18n::format_confirmation_window( $window_h );
 		$is_custom   = SLG_I18n::is_custom_confirmation_window( $settings );
-		$scan_freq   = (string) ( $settings['scan_frequency'] ?? 'every_6_hours' );
+		$scan_freq   = (string) ( $settings['scan_frequency'] ?? 'weekly' );
 		$re_sched    = (string) ( $settings['pending_recheck_schedule'] ?? 'next_scan' );
 		$re_lbl      = SLG_I18n::format_pending_recheck_schedule( $re_sched, $scan_freq );
 		$timing_note = SLG_I18n::get_reconfirm_timing_note( $settings );
@@ -637,10 +638,10 @@ final class SLG_Admin {
 		$pending       = (int) $counts['pending_recheck'] + (int) $counts['confirmed_broken'];
 		$status_filter = sanitize_key( (string) ( $_GET['status'] ?? 'all' ) );
 		$search_query  = trim( sanitize_text_field( wp_unslash( (string) ( $_GET['s'] ?? '' ) ) ) );
-		$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
+		$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
 		$window_lbl    = SLG_I18n::format_confirmation_window( $window_h );
 		$is_custom     = SLG_I18n::is_custom_confirmation_window( $settings );
-		$scan_freq     = (string) ( $settings['scan_frequency'] ?? 'every_6_hours' );
+		$scan_freq     = (string) ( $settings['scan_frequency'] ?? 'weekly' );
 		$freq_lbl      = SLG_I18n::format_scan_frequency( $scan_freq );
 		$re_sched      = (string) ( $settings['pending_recheck_schedule'] ?? 'next_scan' );
 		$re_lbl        = SLG_I18n::format_pending_recheck_schedule( $re_sched, $scan_freq );
@@ -1356,13 +1357,13 @@ final class SLG_Admin {
 					<th scope="row"><?php echo esc_html( SLG_I18n::t( 'Tempo di riconferma prima di segnalare un link rotto', 'Re-confirmation window before alerting' ) ); ?></th>
 					<td>
 						<?php
-						$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
+						$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
 						$presets       = SLG_I18n::get_confirmation_window_presets();
 						$is_custom     = SLG_I18n::is_custom_confirmation_window( $settings );
 						$active_preset = $is_custom ? 'custom' : (string) $window_h;
 						$custom_unit   = ( 0 === $window_h % 24 ) ? 'days' : 'hours';
 						$custom_val    = ( 'days' === $custom_unit ) ? (int) ( $window_h / 24 ) : $window_h;
-						$freq_lbl      = SLG_I18n::format_scan_frequency( (string) ( $settings['scan_frequency'] ?? 'every_6_hours' ) );
+						$freq_lbl      = SLG_I18n::format_scan_frequency( (string) ( $settings['scan_frequency'] ?? 'weekly' ) );
 						?>
 						<div class="slg-reconfirm-controls">
 							<select name="slg_settings[confirmation_window_preset]" class="slg-reconfirm-preset">
@@ -1519,6 +1520,16 @@ final class SLG_Admin {
 						<input type="number" min="50" max="5000" style="width:90px;" name="slg_settings[log_max_entries]" value="<?php echo esc_attr( (string) $settings['log_max_entries'] ); ?>" />
 					</td>
 				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html( SLG_I18n::t( 'Disinstallazione', 'Uninstall' ) ); ?></th>
+					<td>
+						<label>
+							<input type="checkbox" name="slg_settings[delete_data_on_uninstall]" value="1" <?php checked( ! empty( $settings['delete_data_on_uninstall'] ) ); ?> />
+							<?php echo esc_html( SLG_I18n::t( 'Elimina impostazioni, link e statistiche quando il plugin viene eliminato', 'Delete settings, links and statistics when the plugin is deleted' ) ); ?>
+						</label>
+						<p class="description"><?php echo esc_html( SLG_I18n::t( 'Disattivato di default: eliminare e reinstallare il plugin conserva tutti i dati.', 'Off by default: deleting and reinstalling the plugin keeps all data.' ) ); ?></p>
+					</td>
+				</tr>
 			</table>
 			<div class="slg-unsaved-bar" data-slg-unsaved-bar hidden>
 				<span><?php echo esc_html( SLG_I18n::t( 'Hai modifiche non salvate. Salva prima di cambiare tab o pagina.', 'You have unsaved changes. Save before switching tabs or leaving this page.' ) ); ?></span>
@@ -1541,10 +1552,10 @@ final class SLG_Admin {
 	}
 
 	private static function render_guide_tab( array $settings, array $live ): void {
-		$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
+		$window_h      = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
 		$window_lbl    = SLG_I18n::format_confirmation_window( $window_h );
 		$is_custom     = SLG_I18n::is_custom_confirmation_window( $settings );
-		$scan_freq     = (string) ( $settings['scan_frequency'] ?? 'every_6_hours' );
+		$scan_freq     = (string) ( $settings['scan_frequency'] ?? 'weekly' );
 		$freq_lbl      = SLG_I18n::format_scan_frequency( $scan_freq );
 		$re_sched      = (string) ( $settings['pending_recheck_schedule'] ?? 'next_scan' );
 		$re_lbl        = SLG_I18n::format_pending_recheck_schedule( $re_sched, $scan_freq );

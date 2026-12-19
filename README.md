@@ -1,7 +1,7 @@
 # Sentinel Link Guard for WordPress 7.2
 
 ![License](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)
-![PHP](https://img.shields.io/badge/PHP-8.5%2B-777BB4.svg)
+![PHP](https://img.shields.io/badge/PHP-8.3%2B-777BB4.svg)
 ![WordPress](https://img.shields.io/badge/WordPress-7.2%2B-21759B.svg)
 ![GitHub Release](https://img.shields.io/github/v/release/PeopleInside/WP-Sentinel-Link-Guard?label=Release&sort=semver)
 

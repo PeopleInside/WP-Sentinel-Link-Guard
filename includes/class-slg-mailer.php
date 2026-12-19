@@ -11,6 +11,18 @@ final class SLG_Mailer {
 	 * @param bool $defer_server_ip_timeouts When true (interactive admin runs), top browser-verify cURL error 28 rows wait until browser verification completes.
 	 */
 	public static function maybe_send_confirmed_report( bool $defer_server_ip_timeouts = false ): bool {
+		$token = wp_generate_uuid4();
+		if ( ! SLG_Scanner::lock_acquire( 'mail', $token, 120 ) ) {
+			return false;
+		}
+		try {
+			return self::send_confirmed_report_locked( $defer_server_ip_timeouts );
+		} finally {
+			SLG_Scanner::lock_release( 'mail', $token );
+		}
+	}
+
+	private static function send_confirmed_report_locked( bool $defer_server_ip_timeouts ): bool {
 		global $wpdb;
 
 		$settings = slg_get_settings();
@@ -49,7 +61,7 @@ final class SLG_Mailer {
 		}
 
 		$deferred_ids = array();
-		if ( $defer_server_ip_timeouts ) {
+		{ // Always compute: automatic runs have no browser, so timeouts get a grace period for an admin browser check.
 			foreach ( SLG_Scanner::get_browser_verify_candidates() as $cand ) {
 				if ( ! empty( $cand['id'] ) ) {
 					$deferred_ids[ (int) $cand['id'] ] = true;
@@ -78,9 +90,11 @@ final class SLG_Mailer {
 			}
 
 			$row_id = (int) ( $row['id'] ?? 0 );
-			if ( $defer_server_ip_timeouts && isset( $deferred_ids[ $row_id ] ) && null === $row['http_code'] ) {
-				$err_l = strtolower( (string) ( $row['last_error'] ?? '' ) );
-				if ( str_contains( $err_l, 'timed out' ) || str_contains( $err_l, 'curl error 28' ) ) {
+			if ( isset( $deferred_ids[ $row_id ] ) && null === $row['http_code'] ) {
+				$err_l   = strtolower( (string) ( $row['last_error'] ?? '' ) );
+				$conf_ts = ! empty( $row['confirmed_at'] ) ? (int) ( strtotime( (string) $row['confirmed_at'] . ' UTC' ) ?: 0 ) : 0;
+				$in_grace = $defer_server_ip_timeouts || ( $now_ts - $conf_ts ) < ( 7 * DAY_IN_SECONDS );
+				if ( $in_grace && ( str_contains( $err_l, 'timed out' ) || str_contains( $err_l, 'curl error 28' ) ) ) {
 					continue;
 				}
 			}
@@ -238,7 +252,7 @@ final class SLG_Mailer {
 			),
 			array(
 				'url'                  => 'https://www.php.net/',
-				'anchor_text'          => SLG_I18n::t( 'Documentazione PHP 8.5 (esempio)', 'PHP 8.5 documentation (example)' ),
+				'anchor_text'          => SLG_I18n::t( 'Documentazione PHP (esempio)', 'PHP documentation (example)' ),
 				'http_code'            => 200,
 				'last_error'           => 'HTTP 200 OK',
 				'consecutive_failures' => 0,
@@ -248,7 +262,26 @@ final class SLG_Mailer {
 			),
 		);
 
-		$html_body = self::build_html_report( $site_name, $example_rows, $settings, true );
+		$example_prev = array(
+			array(
+				'url'              => 'https://developer.mozilla.org/',
+				'http_code'        => 200,
+				'last_error'       => 'HTTP 200 OK',
+				'_reported_ts'     => time() - ( 30 * DAY_IN_SECONDS ),
+				'sim_source_title' => SLG_I18n::t( 'Vecchio articolo di esempio — Simulazione Test', 'Older sample article — Test Simulation' ),
+				'sim_edit_url'     => $admin_url,
+			),
+			array(
+				'url'              => 'https://www.w3.org/',
+				'http_code'        => 200,
+				'last_error'       => 'HTTP 200 OK',
+				'_reported_ts'     => time() - ( 75 * DAY_IN_SECONDS ),
+				'sim_source_title' => SLG_I18n::t( 'Pagina di esempio già segnalata — Simulazione Test', 'Previously reported sample page — Test Simulation' ),
+				'sim_edit_url'     => $admin_url,
+			),
+		);
+
+		$html_body = self::build_html_report( $site_name, $example_rows, $settings, true, $example_prev );
 		$headers   = array( 'Content-Type: text/html; charset=UTF-8' );
 		$delivery  = self::send_wp_mail_with_diagnostics( $recipients, $subject, $html_body, $headers );
 
@@ -518,7 +551,7 @@ final class SLG_Mailer {
 							</tbody>
 						</table>
 
-						<?php if ( ! $is_test && ! empty( $previously_reported ) ) : ?>
+						<?php if ( ! empty( $previously_reported ) ) : ?>
 							<div class="slg-mail-prev-box" style="margin-top: 22px; padding: 14px 16px; border-radius: 8px; background-color: #f4f4f5; border: 1px solid #e4e4e7;">
 								<div style="margin-bottom: 6px;">
 									<span class="slg-mail-prev-badge" style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.03em; background-color: #e4e4e7; color: #3f3f46;">
@@ -542,7 +575,9 @@ final class SLG_Mailer {
 									<tbody>
 									<?php foreach ( $previously_reported as $p_row ) : ?>
 										<?php
-										$p_ctx    = SLG_Database::get_link_source_context( $p_row );
+										$p_ctx    = $is_test
+											? array( 'title' => (string) ( $p_row['sim_source_title'] ?? '' ), 'edit_url' => (string) ( $p_row['sim_edit_url'] ?? '' ) )
+											: SLG_Database::get_link_source_context( $p_row );
 										$p_rep_ts = (int) ( $p_row['_reported_ts'] ?? 0 );
 										$p_status = ! empty( $p_row['last_error'] )
 											? (string) $p_row['last_error']
@@ -584,8 +619,8 @@ final class SLG_Mailer {
 							echo esc_html(
 								sprintf(
 									SLG_I18n::t(
-										'Sentinel Link Guard v%s · Nessun reinvio dello stesso link per %d giorni · WordPress 7.2 / PHP 8.5+',
-										'Sentinel Link Guard v%s · %d-day per-link email deduplication · WordPress 7.2 / PHP 8.5+'
+										'Sentinel Link Guard v%s · Nessun reinvio dello stesso link per %d giorni · WordPress 7.2 / PHP 8.3+',
+										'Sentinel Link Guard v%s · %d-day per-link email deduplication · WordPress 7.2 / PHP 8.3+'
 									),
 									SLG_VERSION,
 									$cooldown_days
