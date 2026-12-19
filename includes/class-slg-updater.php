@@ -61,6 +61,10 @@ final class SLG_Updater {
 		}
 
 		$version      = ltrim( (string) $body['tag_name'], 'vV' );
+		if ( 1 !== preg_match( '/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.\-]+)?$/', $version ) ) {
+			set_site_transient( self::CACHE_KEY, array( 'version' => '' ), 1800 );
+			return null;
+		}
 		$download_url = (string) ( $body['zipball_url'] ?? '' );
 
 		// Prefer the release ZIP asset packaged by GitHub Actions (sentinel-link-guard.zip).
@@ -75,6 +79,12 @@ final class SLG_Updater {
 			}
 		}
 
+		$download_url = self::validate_download_url( $download_url );
+		if ( '' === $download_url ) {
+			set_site_transient( self::CACHE_KEY, array( 'version' => '' ), 1800 );
+			return null;
+		}
+
 		$data = array(
 			'version'      => sanitize_text_field( $version ),
 			'download_url' => esc_url_raw( $download_url ),
@@ -85,6 +95,19 @@ final class SLG_Updater {
 
 		set_site_transient( self::CACHE_KEY, $data, self::CACHE_TTL );
 		return $data;
+	}
+
+	/**
+	 * Only HTTPS packages hosted by GitHub are ever offered to the WordPress upgrader.
+	 */
+	private static function validate_download_url( string $url ): string {
+		$parts = wp_parse_url( $url );
+		if ( ! is_array( $parts ) || 'https' !== strtolower( (string) ( $parts['scheme'] ?? '' ) ) || ! empty( $parts['user'] ) || ! empty( $parts['port'] ) ) {
+			return '';
+		}
+		$host    = strtolower( (string) ( $parts['host'] ?? '' ) );
+		$allowed = array( 'github.com', 'api.github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com' );
+		return in_array( $host, $allowed, true ) ? esc_url_raw( $url ) : '';
 	}
 
 	/**
@@ -111,7 +134,7 @@ final class SLG_Updater {
 		$item->package      = $release['download_url'];
 		$item->tested       = '7.2';
 		$item->requires     = '7.2';
-		$item->requires_php = '8.5';
+		$item->requires_php = '8.3';
 
 		if ( version_compare( $release['version'], SLG_VERSION, '>' ) ) {
 			$transient->response[ $plugin_basename ] = $item;
@@ -143,7 +166,7 @@ final class SLG_Updater {
 		$info->homepage      = 'https://github.com/' . SLG_GITHUB_REPO;
 		$info->requires      = '7.2';
 		$info->tested        = '7.2';
-		$info->requires_php  = '8.5';
+		$info->requires_php  = '8.3';
 		$info->last_updated  = $release['published_at'];
 		$info->download_link = $release['download_url'];
 		$info->sections      = array(

@@ -4,8 +4,8 @@ Donate link: https://github.com/PeopleInside/WP-Sentinel-Link-Guard
 Tags: broken links, link checker, seo, security, wp-cron, github-updater
 Requires at least: 7.2
 Tested up to: 7.2
-Requires PHP: 8.5
-Stable tag: 1.1.7
+Requires PHP: 8.3
+Stable tag: 1.1.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -42,6 +42,9 @@ No. Each scan pass operates inside an 18-second PHP execution budget and seamles
 
 == Changelog ==
 
+
+= 1.1.8 =
+Security & stability release: stronger SSRF protection (IPv6, AAAA, DNS pinning), updater package validation, exception-rule validation, atomic scan lock, fix for a fatal error when sending email reports, race-free progress state, safer time budget, better link extraction. See CHANGELOG.md.
 = 1.1.7 =
 * **Customizable Re-Confirmation Window (Presets + Custom)**: Choose `24h`, `48h`, `72h`, `7 days`, `14 days`, `30 days`, or a custom duration (`hours`/`days`, up to 90 days / 2160h) in Settings before a link is flagged as confirmed broken and emailed.
 * **Dynamic Info Boxes in Pending, Confirmed & Unverified Views**: Clearly explains how re-confirmation works, active scan frequency + next run, pass/fail outcomes, and explicitly highlights custom re-confirmation periods, plus per-row elapsed waiting timers (`attesa: X / Y`).

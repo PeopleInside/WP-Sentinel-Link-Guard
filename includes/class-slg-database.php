@@ -5,7 +5,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class SLG_Database {
 
-	public const DB_VERSION = '1.1.7';
+	public const DB_VERSION = '1.1.8';
 
 	public static function links_table(): string {
 		global $wpdb;
@@ -25,6 +25,7 @@ final class SLG_Database {
 	public static function maybe_upgrade(): void {
 		if ( self::DB_VERSION !== get_option( 'slg_db_version', '' ) ) {
 			self::install();
+			SLG_Cron::schedule_events();
 		}
 	}
 
@@ -94,10 +95,14 @@ final class SLG_Database {
 		dbDelta( $sql_exceptions );
 		dbDelta( $sql_logs );
 
+		$prev_db_version = (string) get_option( 'slg_db_version', '' );
+		$run_legacy_heal = ( '' === $prev_db_version || version_compare( $prev_db_version, '1.1.7', '<' ) );
+
 		// Mark never-checked rows as 'unverified' instead of 'healthy' so dashboard metrics stay truthful.
 		$wpdb->query( "UPDATE {$links} SET status = 'unverified' WHERE last_checked_at IS NULL AND status = 'healthy'" );
 
 		// Self-heal links falsely flagged by prior versions (header callback regression, HTTP/2 resets, Chrome-TLS WAF EOF/502, 6s/10s timeouts, or Vercel 429).
+		if ( $run_legacy_heal ) {
 		$wpdb->query(
 			"UPDATE {$links}
 			 SET status = 'unverified',
@@ -114,6 +119,7 @@ final class SLG_Database {
 			    OR last_error = 'HTTP 429'
 			    OR last_error = 'HTTP 502'"
 		);
+		}
 
 		// Enforce minimum 6-month (4320 hours) email deduplication window on existing installs.
 		$saved_settings = get_option( SLG_OPTION_KEY, array() );
@@ -140,6 +146,8 @@ final class SLG_Database {
 		wp_clear_scheduled_hook( 'slg_pending_recheck_continue_hook' );
 		delete_transient( 'slg_scan_mutex' );
 		delete_transient( 'slg_stop_flag' );
+		SLG_Scanner::lock_clear( 'scan' );
+		SLG_Scanner::lock_clear( 'mail' );
 
 		// Remove noisy historical per-chunk progress log rows introduced by earlier versions.
 		$wpdb->query(

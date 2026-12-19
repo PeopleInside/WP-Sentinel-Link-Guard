@@ -42,7 +42,7 @@ final class SLG_I18n {
 	 * Returns true when the active re-confirmation window is a custom period (explicitly chosen or non-preset value).
 	 */
 	public static function is_custom_confirmation_window( array $settings ): bool {
-		$hours   = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
+		$hours   = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
 		$presets = array_keys( self::get_confirmation_window_presets() );
 		if ( ! in_array( $hours, $presets, true ) ) {
 			return true;
@@ -206,8 +206,8 @@ final class SLG_I18n {
 	 * @return array{is_warning: bool, text: string}
 	 */
 	public static function get_reconfirm_timing_note( array $settings ): array {
-		$window_h  = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 24 ) );
-		$scan_freq = sanitize_key( (string) ( $settings['scan_frequency'] ?? 'every_6_hours' ) );
+		$window_h  = max( 1, (int) ( $settings['confirmation_window_hours'] ?? 168 ) );
+		$scan_freq = sanitize_key( (string) ( $settings['scan_frequency'] ?? 'weekly' ) );
 		$re_sched  = sanitize_key( (string) ( $settings['pending_recheck_schedule'] ?? 'next_scan' ) );
 		$win_lbl   = self::format_confirmation_window( $window_h );
 		$scan_lbl  = self::format_scan_frequency( $scan_freq );

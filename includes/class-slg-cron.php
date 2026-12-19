@@ -101,6 +101,16 @@ final class SLG_Cron {
 	}
 
 	public static function handle_scheduled_scan(): void {
+		$state = slg_get_runtime_state();
+		if (
+			'running' === (string) $state['scan_status']
+			&& 'full' === (string) $state['scan_mode']
+			&& ( time() - (int) $state['scan_started_at'] ) < ( 6 * HOUR_IN_SECONDS )
+		) {
+			// A scan is already in progress: resume it instead of restarting from zero.
+			self::schedule_continuation();
+			return;
+		}
 		SLG_Scanner::run_scan( 'cron', true );
 	}
 

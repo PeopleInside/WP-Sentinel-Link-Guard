@@ -2,6 +2,38 @@
 
 All notable changes to **Sentinel Link Guard** will be documented in this file.
 
+## [1.1.8] - 2026-12-19
+### Changed
+- **New defaults** (only for installs without saved values; existing settings are never overwritten): automatic scan every **7 days** (`weekly`) and re-confirmation window of **7 days (168 h)**.
+- **Uninstall keeps your data by default**: new setting *Delete settings, links and statistics when the plugin is deleted* (off by default). Previously, deleting and reinstalling the plugin wiped settings, links and statistics.
+- **Test email** now also shows the grey *Previously reported* section with sample links.
+- **Automatic scans and server-IP timeouts**: with nobody logged in, links failing only with a connection timeout (cURL 28) are no longer emailed for up to 7 days after confirmation, giving an admin browser check the chance to clear false positives.
+
+### Fixed
+- **Upgrade reset**: the legacy self-heal query ran on *every* version bump and reset links whose last error was `HTTP 429`, `HTTP 502` or a 6/10 s timeout back to *Unverified* (zeroing failure counters), pushing WAF-protected links back into re-verification. It now runs only when upgrading from a version older than 1.1.7.
+- NAT64 (`64:ff9b::/96`) addresses are judged by their embedded IPv4 instead of being blocked outright.
+
+### Changed (platform)
+- **Minimum PHP lowered to 8.3** (plugin header, `readme.txt`, README badge and updater metadata). Code verified with `php -l` on PHP 8.3.
+
+### Security
+- **SSRF hardening**: URL validation now handles bracketed IPv6 literals (`http://[::1]/`), IPv4-mapped IPv6, ULA/link-local/multicast ranges, CGNAT `100.64.0.0/10`, reserved names (`localhost`, `.local`, `.internal`, `.lan`) and checks **both A and AAAA** DNS records. Previously `http://[::1]:PORT/` and similar literals bypassed the filter in the custom-redirect fallback path.
+- **DNS-rebinding protection**: vetted IPs are pinned (`CURLOPT_RESOLVE`) for the direct-cURL probes and the manual redirect follower.
+- **Updater**: release version strings are validated and the package URL must be HTTPS on a GitHub-owned host; anything else is discarded.
+- **Exceptions input validation**: `domain` (accepts URLs, strips scheme/path/port, IDN to punycode), `exact_url` (must be `http(s)://`), `pattern` (rejects catch-all patterns such as `*`) and `status_code` (100-599 only) are normalized/validated instead of being stored as silent no-op rules.
+
+### Fixed
+- **Fatal error on email reports**: `SLG_Mailer` called `SLG_Scanner::sync_posts_for_statuses()`, which was `private` — every confirmed-broken report would have crashed. Method is now public.
+- **Scan lock race**: the transient mutex (`get_transient` + `set_transient`) was not atomic and unreliable with object caches; replaced with an atomic `INSERT IGNORE` lock with safe stale-lock takeover. Also protects against duplicate emails (`mail` lock).
+- **Stale state overwrites**: progress writes used a stale in-memory copy of the runtime state and could undo a concurrent **Stop** click or notice; progress is now merged via `slg_update_runtime_state()`.
+- **Timeout safety**: chunk budget lowered 16s → 12s (budget + worst-case single URL cap stays under 30s) and `set_time_limit(60)` requested on a best-effort basis.
+- **Scheduled scan restarting a running scan from zero**: the cron trigger now resumes an in-progress scan (<6h) instead of resetting its progress.
+- **Status-code exception filter** wrongly applied to network failures (no HTTP code), hiding genuine DNS/connection errors for the whole domain; it now only matches the exact code.
+- **Link extraction**: now supports single-quoted, unquoted and mixed-quote `href` values; URL fragments (`#...`) are stripped so identical pages are not probed multiple times; absurdly long/invalid URLs are ignored.
+- **Strict-mode MySQL**: error messages are truncated to the `last_error` column size before saving.
+- **Multisite / new sites**: cron events are (re)scheduled on upgrade; `SLG_Cron::init()` now runs before `SLG_Database::maybe_upgrade()` so custom schedules exist when events are created.
+- Uninstall now also removes the lock options.
+
 ## [1.1.7] - 2026-12-18
 ### Added
 - **Preset & Custom Re-Confirmation Window**: Upgraded `confirmation_window_hours` in Settings with quick presets (`24h`, `48h`, `72h`, `7 days`, `14 days`, `30 days`) plus a `Custom...` duration control (`hours` / `days`, up to `90 days / 2160 hours`), live preview, and `confirmation_window_is_custom` tracking.
